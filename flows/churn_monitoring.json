@@ -1,0 +1,163 @@
+{
+  "name": "Fitness Studio Churn Monitoring",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 7 * * 1"
+            }
+          ]
+        }
+      },
+      "id": "cron-trigger",
+      "name": "Weekly Monday 7am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/fitness/extract",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "extract-data",
+      "name": "Extract Members + Attendance",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/fitness/analyze-churn",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "analyze-churn",
+      "name": "Analyze Churn Risk",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "at-risk-check",
+              "leftValue": "={{ $json.at_risk }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-at-risk",
+      "name": "Any At-Risk?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [660, 0]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_EMAIL_FROM }}",
+        "toEmail": "={{ $env.ALERT_EMAIL_TO }}",
+        "subject": "=Fitness Alert - {{ $json.at_risk }} members at risk of churning (week ending {{ $json.week_ending }})",
+        "emailType": "text",
+        "message": "=Churn analysis completed for week ending {{ $json.week_ending }}.\n\nTotal members analyzed: {{ $json.total_members_analyzed }}\nAt-risk (score >= 0.5): {{ $json.at_risk }}\nDeclining attendance: {{ $json.declining }}\nStable: {{ $json.stable }}\nImproving: {{ $json.improving }}\n\nAt-risk members need outreach — attendance is declining or dropped to zero.\n\nDetails:\n{{ JSON.stringify($json.results.filter(r => r.risk_score >= 0.5), null, 2) }}"
+      },
+      "id": "alert-at-risk",
+      "name": "Alert - At-Risk Members",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [880, -100]
+    },
+    {
+      "parameters": {},
+      "id": "all-healthy",
+      "name": "All Members Healthy",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [880, 100]
+    }
+  ],
+  "connections": {
+    "Weekly Monday 7am": {
+      "main": [
+        [
+          {
+            "node": "Extract Members + Attendance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Members + Attendance": {
+      "main": [
+        [
+          {
+            "node": "Analyze Churn Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze Churn Risk": {
+      "main": [
+        [
+          {
+            "node": "Any At-Risk?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any At-Risk?": {
+      "main": [
+        [
+          {
+            "node": "Alert - At-Risk Members",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "All Members Healthy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

@@ -1,0 +1,163 @@
+{
+  "name": "Property Management Rent Monitoring",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron-trigger",
+      "name": "Daily 8am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/property/extract",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "extract-data",
+      "name": "Extract Properties + Tenants + Payments",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/property/check-payments",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "check-payments",
+      "name": "Check Rent Payments",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "delinquent-check",
+              "leftValue": "={{ $json.total_delinquent }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-delinquent",
+      "name": "Any Delinquent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [660, 0]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_EMAIL_FROM }}",
+        "toEmail": "={{ $env.ALERT_EMAIL_TO }}",
+        "subject": "=Rent Alert - {{ $json.total_delinquent }} tenants delinquent (${{ $json.total_owed }} owed) - {{ $json.target_date }}",
+        "emailType": "text",
+        "message": "=Rent payment check for {{ $json.target_date }}.\n\nDelinquent tenants: {{ $json.total_delinquent }}\nTotal owed: ${{ $json.total_owed }}\n\nBreakdown:\n- Reminders (3+ days): {{ $json.reminders }}\n- Team notifications (5+ days): {{ $json.notify_team }}\n- 3-Day Notices (7+ days): {{ $json.three_day_notices }}\n- Eviction escalation (14+ days): {{ $json.evictions }}\n\nDetails:\n{{ JSON.stringify($json.results.map(r => ({tenant: r.tenant_name, unit: r.address + ' #' + r.unit_number, owed: '$' + r.balance_owed, days_late: r.days_late, action: r.alert_type})), null, 2) }}"
+      },
+      "id": "alert-delinquent",
+      "name": "Alert - Delinquent Tenants",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [880, -100]
+    },
+    {
+      "parameters": {},
+      "id": "all-clear",
+      "name": "All Rent Paid",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [880, 100]
+    }
+  ],
+  "connections": {
+    "Daily 8am": {
+      "main": [
+        [
+          {
+            "node": "Extract Properties + Tenants + Payments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Properties + Tenants + Payments": {
+      "main": [
+        [
+          {
+            "node": "Check Rent Payments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Rent Payments": {
+      "main": [
+        [
+          {
+            "node": "Any Delinquent?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Delinquent?": {
+      "main": [
+        [
+          {
+            "node": "Alert - Delinquent Tenants",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "All Rent Paid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

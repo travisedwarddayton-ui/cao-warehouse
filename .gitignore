@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+data/**/*.parquet
+data/**/*.json
+data/**/*.duckdb
+data/**/*.duckdb.wal
+.venv/
+*.egg-info/
+duckdb-ui.Dockerfile

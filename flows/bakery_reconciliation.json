@@ -1,0 +1,163 @@
+{
+  "name": "Bakery Daily Reconciliation",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 6 * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron-trigger",
+      "name": "Daily 6am Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/extract",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "extract-data",
+      "name": "Extract POS + Uber + Bank",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/reconcile",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"auto_approve_threshold\": 0.0}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "run-reconciliation",
+      "name": "Run Reconciliation",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "flagged-check",
+              "leftValue": "={{ $json.flagged }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-flagged",
+      "name": "Any Flagged?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [660, 0]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_EMAIL_FROM }}",
+        "toEmail": "={{ $env.ALERT_EMAIL_TO }}",
+        "subject": "=Bakery Reconciliation Alert - {{ $json.flagged }} stores flagged ({{ $json.target_date }})",
+        "emailType": "text",
+        "message": "=Reconciliation completed for {{ $json.target_date }}.\n\nTotal stores: {{ $json.total_stores }}\nAuto-approved: {{ $json.auto_approved }}\nFlagged for review: {{ $json.flagged }}\n\nPlease review the flagged stores in the reconciliation dashboard.\n\nFlagged details:\n{{ JSON.stringify($json.results.filter(r => !r.pos_r365_match || (r.uber_bank_match !== null && !r.uber_bank_match)), null, 2) }}"
+      },
+      "id": "alert-amy",
+      "name": "Email Amy - Flagged Stores",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [880, -100]
+    },
+    {
+      "parameters": {},
+      "id": "all-clear",
+      "name": "All Matched - No Action",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [880, 100]
+    }
+  ],
+  "connections": {
+    "Daily 6am Trigger": {
+      "main": [
+        [
+          {
+            "node": "Extract POS + Uber + Bank",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract POS + Uber + Bank": {
+      "main": [
+        [
+          {
+            "node": "Run Reconciliation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Reconciliation": {
+      "main": [
+        [
+          {
+            "node": "Any Flagged?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Flagged?": {
+      "main": [
+        [
+          {
+            "node": "Email Amy - Flagged Stores",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "All Matched - No Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

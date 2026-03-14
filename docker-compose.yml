@@ -1,0 +1,49 @@
+services:
+  engine:
+    build:
+      context: ./engine
+    ports:
+      - "8100:8100"
+    volumes:
+      - bakery_data:/app/data/bakery
+      - sportsbook_data:/app/data/sportsbook
+      - property_data:/app/data/property
+      - fitness_data:/app/data/fitness
+      - email_data:/app/data/email
+    env_file:
+      - .env
+    environment:
+      - BAKERY_DATA_DIR=/app/data/bakery
+      - SPORTSBOOK_DATA_DIR=/app/data/sportsbook
+      - PROPERTY_DATA_DIR=/app/data/property
+      - FITNESS_DATA_DIR=/app/data/fitness
+      - EMAIL_DATA_DIR=/app/data/email
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8100/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  n8n:
+    image: n8nio/n8n:latest
+    ports:
+      - "5678:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+    environment:
+      - N8N_HOST=0.0.0.0
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=http://localhost:5678
+      - N8N_RUNNERS_ENABLED=true
+    depends_on:
+      engine:
+        condition: service_healthy
+
+volumes:
+  bakery_data:
+  sportsbook_data:
+  property_data:
+  fitness_data:
+  email_data:
+  n8n_data:

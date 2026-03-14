@@ -1,0 +1,246 @@
+{
+  "name": "Email Command Center — Triage & Briefing",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/15 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron-15min",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/extract",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "extract-emails",
+      "name": "Extract Emails + Attachments",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/classify",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "classify-emails",
+      "name": "Classify & Generate Briefing",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "critical-check",
+              "leftValue": "={{ $json.by_urgency.filter(u => u.urgency_level === 'critical').map(u => u.count)[0] || 0 }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-critical",
+      "name": "Any Critical?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [660, 0]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_EMAIL_FROM }}",
+        "toEmail": "={{ $env.ALERT_EMAIL_TO }}",
+        "subject": "=URGENT: {{ $json.by_urgency.filter(u => u.urgency_level === 'critical').map(u => u.count)[0] }} critical emails need attention ({{ $json.briefing.date }})",
+        "emailType": "text",
+        "message": "=Email triage completed for {{ $json.briefing.date }}.\n\nTotal emails processed: {{ $json.classified }}\nAction required: {{ $json.action_required_count }}\n\nBy urgency:\n{{ JSON.stringify($json.by_urgency, null, 2) }}\n\nBy business line:\n{{ JSON.stringify($json.by_business_line, null, 2) }}\n\nTop 3 critical items:\n{{ JSON.stringify($json.briefing.top_items.slice(0, 3), null, 2) }}"
+      },
+      "id": "alert-critical",
+      "name": "Alert - Critical Emails",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [880, -100]
+    },
+    {
+      "parameters": {},
+      "id": "no-critical",
+      "name": "No Critical Items",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [880, 100]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 7 * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron-daily-7am",
+      "name": "Daily 7am Briefing",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/classify",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "morning-classify",
+      "name": "Morning Classification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "url": "https://graph.facebook.com/v18.0/{{ $env.WHATSAPP_PHONE_ID }}/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WHATSAPP_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"messaging_product\": \"whatsapp\",\n  \"to\": \"{{ $env.ALERT_WHATSAPP_TO }}\",\n  \"type\": \"text\",\n  \"text\": {\n    \"body\": \"Good morning Carlos. Here are your top 3 emails today:\\n\\n{{ $json.briefing.top_items.slice(0, 3).map((item, i) => `${i+1}. [${item.business_line.toUpperCase()}] ${item.subject} (urgency: ${item.urgency_score}/10)`).join('\\n') }}\\n\\nTotal unread: {{ $json.briefing.total_unread }}\\nAction required: {{ $json.action_required_count }}\"\n  }\n}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "whatsapp-briefing",
+      "name": "WhatsApp Top 3",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 300]
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Extract Emails + Attachments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Emails + Attachments": {
+      "main": [
+        [
+          {
+            "node": "Classify & Generate Briefing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify & Generate Briefing": {
+      "main": [
+        [
+          {
+            "node": "Any Critical?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Critical?": {
+      "main": [
+        [
+          {
+            "node": "Alert - Critical Emails",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Critical Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Daily 7am Briefing": {
+      "main": [
+        [
+          {
+            "node": "Morning Classification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Morning Classification": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Top 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
