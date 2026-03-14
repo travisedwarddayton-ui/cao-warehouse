@@ -1,5 +1,6 @@
-"""Email Command Center LOB Router — triage & briefing endpoints."""
+"""Email Command Center LOB Router — triage, briefing, and IMAP streaming."""
 
+import json
 import os
 from datetime import date, datetime
 
@@ -8,11 +9,16 @@ from pydantic import BaseModel
 
 from email_cc.extractors.email_ingest import extract_emails
 from email_cc.extractors.attachments import extract_attachments
+from email_cc.extractors.imap_stream import EmailStreamer
 from email_cc.classification.triage import classify_emails, generate_briefing
 
 router = APIRouter(prefix="/email", tags=["email"])
 
 DATA_DIR = os.environ.get("EMAIL_DATA_DIR", "/app/data/email")
+
+# IMAP streaming — configured via IMAP_ACCOUNTS_JSON env var
+# Format: [{"email": "...", "host": "...", "port": 993, "password": "..."}]
+_streamer: EmailStreamer | None = None
 
 
 class ExtractRequest(BaseModel):
@@ -25,7 +31,60 @@ class ClassifyRequest(BaseModel):
 
 @router.get("/health")
 def health():
-    return {"status": "ok", "lob": "email", "timestamp": datetime.utcnow().isoformat()}
+    stream_status = _streamer.status() if _streamer else []
+    return {
+        "status": "ok",
+        "lob": "email",
+        "timestamp": datetime.utcnow().isoformat(),
+        "streaming": len(stream_status) > 0,
+        "streams": stream_status,
+    }
+
+
+@router.post("/stream/start")
+def start_stream():
+    """Start IMAP IDLE streaming for all configured accounts."""
+    global _streamer
+
+    if _streamer:
+        return {"status": "already_running", "streams": _streamer.status()}
+
+    accounts_json = os.environ.get("IMAP_ACCOUNTS_JSON", "[]")
+    accounts = json.loads(accounts_json)
+
+    if not accounts:
+        raise HTTPException(
+            status_code=400,
+            detail="No IMAP accounts configured. Set IMAP_ACCOUNTS_JSON env var.",
+        )
+
+    _streamer = EmailStreamer(accounts, DATA_DIR)
+    _streamer.start()
+
+    return {"status": "started", "streams": _streamer.status()}
+
+
+@router.post("/stream/stop")
+def stop_stream():
+    """Stop all IMAP IDLE streams."""
+    global _streamer
+
+    if not _streamer:
+        return {"status": "not_running"}
+
+    _streamer.stop()
+    _streamer = None
+
+    return {"status": "stopped"}
+
+
+@router.get("/stream/status")
+def stream_status():
+    """Get status of all IMAP IDLE streams."""
+    if not _streamer:
+        return {"streaming": False, "streams": []}
+
+    return {"streaming": True, "streams": _streamer.status()}
 
 
 @router.post("/extract")
