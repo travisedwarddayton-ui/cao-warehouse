@@ -1,4 +1,4 @@
-"""Bakery LOB Router — discrete extraction, reconciliation, and approval endpoints."""
+"""Bakery LOB Router — POS approval, Uber journal entries, R365 integration."""
 
 import os
 from datetime import date, datetime
@@ -8,8 +8,7 @@ from pydantic import BaseModel
 
 from bakery.extractors.pos import extract_pos
 from bakery.extractors.uber_eats import extract_uber_eats
-from bakery.extractors.bank import extract_bank
-from bakery.reconciliation.reconcile import run_reconciliation
+from bakery.reconciliation.reconcile import reconcile_pos_r365, generate_uber_journal_entries
 
 router = APIRouter(prefix="/bakery", tags=["bakery"])
 
@@ -25,39 +24,16 @@ class ReconcileRequest(BaseModel):
     auto_approve_threshold: float = 0.0
 
 
-class ReconcileResult(BaseModel):
-    store_id: str
-    target_date: str
-    pos_gross: float
-    r365_imported: float
-    uber_gross: float | None
-    uber_deductions: float | None
-    uber_net: float | None
-    bank_deposit: float | None
-    pos_r365_match: bool
-    uber_bank_match: bool | None
-    pos_r365_delta: float
-    uber_bank_delta: float | None
-
-
-class ReconcileResponse(BaseModel):
-    target_date: str
-    total_stores: int
-    auto_approved: int
-    flagged: int
-    results: list[ReconcileResult]
-
-
 @router.get("/health")
 def health():
     return {"status": "ok", "lob": "bakery", "timestamp": datetime.utcnow().isoformat()}
 
 
-# --- Discrete extraction endpoints (called in parallel by N8N) ---
+# --- Extraction: each source independently → DuckDB ---
 
 @router.post("/extract/pos")
 def extract_pos_data(req: DateRequest):
-    """Extract POS daily sales for all stores → DuckDB."""
+    """Extract POS daily sales for all ~20 stores → DuckDB."""
     target = req.target_date or date.today()
     count = extract_pos(target, DATA_DIR)
     return {"source": "pos", "target_date": str(target), "records": count}
@@ -65,64 +41,79 @@ def extract_pos_data(req: DateRequest):
 
 @router.post("/extract/uber")
 def extract_uber_data(req: DateRequest):
-    """Extract Uber Eats commission/ads/marketing breakdown → DuckDB."""
+    """Extract Uber Eats gross, commission, ads, marketing → DuckDB."""
     target = req.target_date or date.today()
     count = extract_uber_eats(target, DATA_DIR)
     return {"source": "uber_eats", "target_date": str(target), "records": count}
 
 
-@router.post("/extract/bank")
-def extract_bank_data(req: DateRequest):
-    """Extract bank deposit amounts for reconciliation → DuckDB."""
-    target = req.target_date or date.today()
-    count = extract_bank(target, DATA_DIR)
-    return {"source": "bank", "target_date": str(target), "records": count}
+# --- Task 1: POS vs R365 import approval ---
 
-
-# --- Reconciliation (runs after all extractions land) ---
-
-@router.post("/reconcile", response_model=ReconcileResponse)
-def reconcile(req: ReconcileRequest):
-    """Compare POS + Uber + Bank in DuckDB. Flag mismatches."""
+@router.post("/reconcile/pos-r365")
+def reconcile_pos(req: ReconcileRequest):
+    """Compare POS net sales vs R365 imported amount.
+    Match → auto-approve. Delta → flag for Amy."""
     target = req.target_date or date.today()
 
-    results = run_reconciliation(target, DATA_DIR, req.auto_approve_threshold)
+    results = reconcile_pos_r365(target, DATA_DIR, req.auto_approve_threshold)
 
-    auto_approved = [r for r in results if r["pos_r365_match"] and (r["uber_bank_match"] is None or r["uber_bank_match"])]
-    flagged = [r for r in results if not r["pos_r365_match"] or (r["uber_bank_match"] is not None and not r["uber_bank_match"])]
+    approved = [r for r in results if r["status"] == "approved"]
+    flagged = [r for r in results if r["status"] == "flagged"]
 
-    return ReconcileResponse(
-        target_date=str(target),
-        total_stores=len(results),
-        auto_approved=len(auto_approved),
-        flagged=len(flagged),
-        results=[ReconcileResult(**r) for r in results],
-    )
+    return {
+        "task": "pos_r365_approval",
+        "target_date": str(target),
+        "total_stores": len(results),
+        "auto_approved": len(approved),
+        "flagged": len(flagged),
+        "results": results,
+    }
 
 
-# --- Approval (push matched entries to R365) ---
+# --- Task 2: Uber Eats journal entry generation ---
 
-@router.post("/approve")
-def approve_to_r365(req: DateRequest):
-    """Push auto-approved reconciliation results to Restaurant 365.
+@router.post("/uber/journal-entries")
+def uber_journal(req: DateRequest):
+    """Calculate Uber net (gross - commission - ads - marketing).
+    Generate journal entries for R365."""
+    target = req.target_date or date.today()
 
-    TODO: Wire to R365 API once credentials available.
-    Currently returns what would be approved.
-    """
+    entries = generate_uber_journal_entries(target, DATA_DIR)
+
+    total_gross = round(sum(e["uber_gross"] for e in entries), 2)
+    total_net = round(sum(e["uber_net"] for e in entries), 2)
+    total_deductions = round(total_gross - total_net, 2)
+
+    return {
+        "task": "uber_journal_entries",
+        "target_date": str(target),
+        "stores": len(entries),
+        "total_gross": total_gross,
+        "total_deductions": total_deductions,
+        "total_net": total_net,
+        "entries": entries,
+    }
+
+
+# --- Approve to R365 ---
+
+@router.post("/approve/pos-r365")
+def approve_pos_to_r365(req: DateRequest):
+    """Push auto-approved POS reconciliation results to R365.
+    TODO: Wire to R365 API once credentials available."""
     import duckdb
 
     target = req.target_date or date.today()
-    results_path = os.path.join(DATA_DIR, "reconciliation", f"{target}.parquet")
+    results_path = os.path.join(DATA_DIR, "pos_r365_reconciliation", f"{target}.parquet")
 
     if not os.path.exists(results_path):
         raise HTTPException(status_code=404, detail=f"No reconciliation results for {target}")
 
     con = duckdb.connect()
     approved = con.execute(f"""
-        SELECT store_id, target_date, pos_gross, uber_net, bank_deposit
+        SELECT store_id, target_date, pos_net_sales, r365_imported, delta
         FROM '{results_path}'
-        WHERE pos_r365_match = true
-          AND (uber_bank_match IS NULL OR uber_bank_match = true)
+        WHERE status = 'approved'
     """).fetchdf()
     con.close()
 
@@ -131,26 +122,62 @@ def approve_to_r365(req: DateRequest):
     return {
         "target_date": str(target),
         "approved_count": len(records),
-        "r365_status": "pending_integration",  # TODO: replace with actual R365 API call
+        "r365_status": "pending_integration",
+        "entries": records,
+    }
+
+
+@router.post("/approve/uber-journal")
+def approve_uber_to_r365(req: DateRequest):
+    """Push Uber journal entries to R365.
+    TODO: Wire to R365 API once credentials available."""
+    import duckdb
+
+    target = req.target_date or date.today()
+    entries_path = os.path.join(DATA_DIR, "uber_journal_entries", f"{target}.parquet")
+
+    if not os.path.exists(entries_path):
+        raise HTTPException(status_code=404, detail=f"No journal entries for {target}")
+
+    con = duckdb.connect()
+    entries = con.execute(f"SELECT * FROM '{entries_path}'").fetchdf()
+    con.close()
+
+    records = entries.to_dict(orient="records")
+
+    return {
+        "target_date": str(target),
+        "journal_entry_count": len(records),
+        "r365_status": "pending_integration",
         "entries": records,
     }
 
 
 @router.get("/results/{target_date}")
 def get_results(target_date: date):
+    """Get all bakery results for a date."""
     import duckdb
 
-    results_path = os.path.join(DATA_DIR, "reconciliation", f"{target_date}.parquet")
-    if not os.path.exists(results_path):
-        raise HTTPException(status_code=404, detail=f"No results for {target_date}")
-
+    results = {}
     con = duckdb.connect()
-    df = con.execute(f"SELECT * FROM '{results_path}'").fetchdf()
+
+    for name, subdir in [
+        ("pos_r365", "pos_r365_reconciliation"),
+        ("uber_journals", "uber_journal_entries"),
+    ]:
+        path = os.path.join(DATA_DIR, subdir, f"{target_date}.parquet")
+        if os.path.exists(path):
+            df = con.execute(f"SELECT * FROM '{path}'").fetchdf()
+            records = df.to_dict(orient="records")
+            for r in records:
+                for k, v in r.items():
+                    if isinstance(v, float) and (v != v):
+                        r[k] = None
+            results[name] = records
+
     con.close()
 
-    records = df.to_dict(orient="records")
-    for r in records:
-        for k, v in r.items():
-            if isinstance(v, float) and (v != v):
-                r[k] = None
-    return records
+    if not results:
+        raise HTTPException(status_code=404, detail=f"No results for {target_date}")
+
+    return results
