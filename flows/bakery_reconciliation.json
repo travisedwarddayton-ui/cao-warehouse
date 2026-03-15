@@ -26,7 +26,22 @@
       "name": "POS → DuckDB",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [260, -50]
+      "position": [260, -100]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/extract/r365",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {"timeout": 60000}
+      },
+      "id": "extract-r365",
+      "name": "R365 → DuckDB",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [260, 50]
     },
     {
       "parameters": {
@@ -41,7 +56,18 @@
       "name": "Uber Eats → DuckDB",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [260, 250]
+      "position": [260, 300]
+    },
+    {
+      "parameters": {
+        "mode": "chooseBranch",
+        "output": "wait"
+      },
+      "id": "wait-pos-r365",
+      "name": "Wait POS + R365",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [520, -25]
     },
     {
       "parameters": {
@@ -53,25 +79,10 @@
         "options": {"timeout": 60000}
       },
       "id": "reconcile-pos",
-      "name": "POS vs R365 — Match?",
+      "name": "Reconcile POS vs R365",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [520, -50]
-    },
-    {
-      "parameters": {
-        "method": "POST",
-        "url": "http://engine:8100/bakery/uber/journal-entries",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "{}",
-        "options": {"timeout": 60000}
-      },
-      "id": "uber-journal",
-      "name": "Uber → Journal Entries",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [520, 250]
+      "position": [740, -25]
     },
     {
       "parameters": {
@@ -88,10 +99,10 @@
         "options": {}
       },
       "id": "check-flagged",
-      "name": "Any POS Mismatches?",
+      "name": "Mismatches?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
-      "position": [780, -50]
+      "position": [960, -25]
     },
     {
       "parameters": {
@@ -99,13 +110,13 @@
         "toEmail": "={{ $env.ALERT_EMAIL_TO }}",
         "subject": "=Bakery POS — {{ $json.flagged }} stores flagged ({{ $json.target_date }})",
         "emailType": "text",
-        "message": "=POS vs R365 reconciliation for {{ $json.target_date }}:\n\nStores: {{ $json.total_stores }} | Approved: {{ $json.auto_approved }} | Flagged: {{ $json.flagged }}\n\nFlagged stores (delta ≠ 0):\n{{ JSON.stringify($json.results.filter(r => r.status === 'flagged'), null, 2) }}"
+        "message": "=POS vs R365 for {{ $json.target_date }}:\n\nStores: {{ $json.total_stores }} | Approved: {{ $json.auto_approved }} | Flagged: {{ $json.flagged }}\n\nFlagged:\n{{ JSON.stringify($json.results.filter(r => r.status === 'flagged'), null, 2) }}"
       },
       "id": "alert-amy",
-      "name": "Email Amy — POS Flagged",
+      "name": "Email Amy — Flagged",
       "type": "n8n-nodes-base.emailSend",
       "typeVersion": 2.1,
-      "position": [1040, -150]
+      "position": [1200, -125]
     },
     {
       "parameters": {
@@ -117,10 +128,25 @@
         "options": {"timeout": 60000}
       },
       "id": "approve-pos",
-      "name": "Approve POS → R365",
+      "name": "Approve → R365",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1040, 50]
+      "position": [1200, 50]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/uber/journal-entries",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {"timeout": 60000}
+      },
+      "id": "uber-journal",
+      "name": "Calculate Uber Net",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [520, 300]
     },
     {
       "parameters": {
@@ -132,36 +158,43 @@
         "options": {"timeout": 60000}
       },
       "id": "approve-uber",
-      "name": "Push Uber Journal → R365",
+      "name": "Journal Entries → R365",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [780, 250]
+      "position": [740, 300]
     }
   ],
   "connections": {
     "Daily 6am": {
       "main": [[
         {"node": "POS → DuckDB", "type": "main", "index": 0},
+        {"node": "R365 → DuckDB", "type": "main", "index": 0},
         {"node": "Uber Eats → DuckDB", "type": "main", "index": 0}
       ]]
     },
     "POS → DuckDB": {
-      "main": [[{"node": "POS vs R365 — Match?", "type": "main", "index": 0}]]
+      "main": [[{"node": "Wait POS + R365", "type": "main", "index": 0}]]
+    },
+    "R365 → DuckDB": {
+      "main": [[{"node": "Wait POS + R365", "type": "main", "index": 1}]]
+    },
+    "Wait POS + R365": {
+      "main": [[{"node": "Reconcile POS vs R365", "type": "main", "index": 0}]]
+    },
+    "Reconcile POS vs R365": {
+      "main": [[{"node": "Mismatches?", "type": "main", "index": 0}]]
+    },
+    "Mismatches?": {
+      "main": [
+        [{"node": "Email Amy — Flagged", "type": "main", "index": 0}],
+        [{"node": "Approve → R365", "type": "main", "index": 0}]
+      ]
     },
     "Uber Eats → DuckDB": {
-      "main": [[{"node": "Uber → Journal Entries", "type": "main", "index": 0}]]
+      "main": [[{"node": "Calculate Uber Net", "type": "main", "index": 0}]]
     },
-    "POS vs R365 — Match?": {
-      "main": [[{"node": "Any POS Mismatches?", "type": "main", "index": 0}]]
-    },
-    "Uber → Journal Entries": {
-      "main": [[{"node": "Push Uber Journal → R365", "type": "main", "index": 0}]]
-    },
-    "Any POS Mismatches?": {
-      "main": [
-        [{"node": "Email Amy — POS Flagged", "type": "main", "index": 0}],
-        [{"node": "Approve POS → R365", "type": "main", "index": 0}]
-      ]
+    "Calculate Uber Net": {
+      "main": [[{"node": "Journal Entries → R365", "type": "main", "index": 0}]]
     }
   },
   "settings": {"executionOrder": "v1"}

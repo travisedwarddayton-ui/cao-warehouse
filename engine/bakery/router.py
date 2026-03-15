@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from bakery.extractors.pos import extract_pos
 from bakery.extractors.uber_eats import extract_uber_eats
+from bakery.extractors.r365 import extract_r365
 from bakery.reconciliation.reconcile import reconcile_pos_r365, generate_uber_journal_entries
 
 router = APIRouter(prefix="/bakery", tags=["bakery"])
@@ -37,6 +38,14 @@ def extract_pos_data(req: DateRequest):
     target = req.target_date or date.today()
     count = extract_pos(target, DATA_DIR)
     return {"source": "pos", "target_date": str(target), "records": count}
+
+
+@router.post("/extract/r365")
+def extract_r365_data(req: DateRequest):
+    """Extract R365 imported daily sales → DuckDB."""
+    target = req.target_date or date.today()
+    count = extract_r365(target, DATA_DIR)
+    return {"source": "r365", "target_date": str(target), "records": count}
 
 
 @router.post("/extract/uber")
