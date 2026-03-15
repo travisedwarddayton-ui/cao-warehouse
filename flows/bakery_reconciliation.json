@@ -13,27 +13,66 @@
         }
       },
       "id": "cron-trigger",
-      "name": "Daily 6am Trigger",
+      "name": "Daily 6am",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [0, 0]
+      "position": [0, 100]
     },
     {
       "parameters": {
         "method": "POST",
-        "url": "http://engine:8100/bakery/extract",
+        "url": "http://engine:8100/bakery/extract/pos",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "{}",
-        "options": {
-          "timeout": 60000
-        }
+        "options": {"timeout": 60000}
       },
-      "id": "extract-data",
-      "name": "Extract POS + Uber + Bank",
+      "id": "extract-pos",
+      "name": "POS → DuckDB",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [220, 0]
+      "position": [280, -50]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/extract/uber",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {"timeout": 60000}
+      },
+      "id": "extract-uber",
+      "name": "Uber Eats → DuckDB",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [280, 100]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/extract/bank",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {"timeout": 60000}
+      },
+      "id": "extract-bank",
+      "name": "Bank → DuckDB",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [280, 250]
+    },
+    {
+      "parameters": {
+        "mode": "chooseBranch",
+        "output": "wait"
+      },
+      "id": "wait-all",
+      "name": "Wait for All",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [540, 100]
     },
     {
       "parameters": {
@@ -42,15 +81,13 @@
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "{\"auto_approve_threshold\": 0.0}",
-        "options": {
-          "timeout": 60000
-        }
+        "options": {"timeout": 60000}
       },
-      "id": "run-reconciliation",
-      "name": "Run Reconciliation",
+      "id": "reconcile",
+      "name": "Reconcile in DuckDB",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [440, 0]
+      "position": [760, 100]
     },
     {
       "parameters": {
@@ -76,80 +113,130 @@
         "options": {}
       },
       "id": "check-flagged",
-      "name": "Any Flagged?",
+      "name": "Mismatches?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
-      "position": [660, 0]
+      "position": [980, 100]
     },
     {
       "parameters": {
         "fromEmail": "={{ $env.ALERT_EMAIL_FROM }}",
         "toEmail": "={{ $env.ALERT_EMAIL_TO }}",
-        "subject": "=Bakery Reconciliation Alert - {{ $json.flagged }} stores flagged ({{ $json.target_date }})",
+        "subject": "=Bakery Reconciliation — {{ $json.flagged }} stores flagged ({{ $json.target_date }})",
         "emailType": "text",
-        "message": "=Reconciliation completed for {{ $json.target_date }}.\n\nTotal stores: {{ $json.total_stores }}\nAuto-approved: {{ $json.auto_approved }}\nFlagged for review: {{ $json.flagged }}\n\nPlease review the flagged stores in the reconciliation dashboard.\n\nFlagged details:\n{{ JSON.stringify($json.results.filter(r => !r.pos_r365_match || (r.uber_bank_match !== null && !r.uber_bank_match)), null, 2) }}"
+        "message": "=Reconciliation for {{ $json.target_date }}:\n\nStores: {{ $json.total_stores }} | Approved: {{ $json.auto_approved }} | Flagged: {{ $json.flagged }}\n\nFlagged stores:\n{{ JSON.stringify($json.results.filter(r => !r.pos_r365_match || (r.uber_bank_match !== null && !r.uber_bank_match)), null, 2) }}"
       },
       "id": "alert-amy",
-      "name": "Email Amy - Flagged Stores",
+      "name": "Email Amy — Review",
       "type": "n8n-nodes-base.emailSend",
       "typeVersion": 2.1,
-      "position": [880, -100]
+      "position": [1220, 0]
     },
     {
-      "parameters": {},
-      "id": "all-clear",
-      "name": "All Matched - No Action",
-      "type": "n8n-nodes-base.noOp",
-      "typeVersion": 1,
-      "position": [880, 100]
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/approve",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {"timeout": 60000}
+      },
+      "id": "approve-r365",
+      "name": "Approve → R365",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1220, 200]
     }
   ],
   "connections": {
-    "Daily 6am Trigger": {
+    "Daily 6am": {
       "main": [
         [
           {
-            "node": "Extract POS + Uber + Bank",
+            "node": "POS → DuckDB",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Uber Eats → DuckDB",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Bank → DuckDB",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Extract POS + Uber + Bank": {
+    "POS → DuckDB": {
       "main": [
         [
           {
-            "node": "Run Reconciliation",
+            "node": "Wait for All",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Run Reconciliation": {
+    "Uber Eats → DuckDB": {
       "main": [
         [
           {
-            "node": "Any Flagged?",
+            "node": "Wait for All",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Bank → DuckDB": {
+      "main": [
+        [
+          {
+            "node": "Wait for All",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Wait for All": {
+      "main": [
+        [
+          {
+            "node": "Reconcile in DuckDB",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Any Flagged?": {
+    "Reconcile in DuckDB": {
       "main": [
         [
           {
-            "node": "Email Amy - Flagged Stores",
+            "node": "Mismatches?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mismatches?": {
+      "main": [
+        [
+          {
+            "node": "Email Amy — Review",
             "type": "main",
             "index": 0
           }
         ],
         [
           {
-            "node": "All Matched - No Action",
+            "node": "Approve → R365",
             "type": "main",
             "index": 0
           }
