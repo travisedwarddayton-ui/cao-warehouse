@@ -15,10 +15,10 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://engine:8100/neo4j/refresh",
+        "url": "http://engine:8100/email/graph/detect-communities",
         "options": {"timeout": 300000}
       },
-      "name": "Refresh All Entities",
+      "name": "Re-detect Communities",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [250, 300]
@@ -26,10 +26,10 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://engine:8100/neo4j/cross-lob-edges",
-        "options": {"timeout": 120000}
+        "url": "http://engine:8100/email/graph/relabel",
+        "options": {"timeout": 300000}
       },
-      "name": "Wire Cross-LOB Edges",
+      "name": "Re-label Drifted Communities",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [500, 300]
@@ -37,13 +37,24 @@
     {
       "parameters": {
         "method": "GET",
-        "url": "http://engine:8100/neo4j/stats",
+        "url": "http://engine:8100/email/graph/priorities",
+        "options": {"timeout": 60000}
+      },
+      "name": "Compute Community Priorities",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [750, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://engine:8100/email/graph/stats",
         "options": {"timeout": 10000}
       },
       "name": "Get Graph Stats",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [750, 300]
+      "position": [1000, 300]
     },
     {
       "parameters": {
@@ -52,7 +63,7 @@
             {
               "id": "stats-log",
               "name": "refresh_summary",
-              "value": "=Neo4j refresh complete. Nodes: {{ $json.node_count || 0 }}, Edges: {{ $json.edge_count || 0 }}, Cross-LOB: {{ $json.cross_lob_count || 0 }}",
+              "value": "=Neo4j refresh complete. Nodes: {{ $json.email_nodes || 0 }}, Communities: {{ $json.communities || 0 }}, Similarity edges: {{ $json.similarity_edges || 0 }}. Re-labeled: {{ $('Re-label Drifted Communities').item.json.relabeled || 0 }} communities.",
               "type": "string"
             }
           ]
@@ -61,13 +72,14 @@
       "name": "Log Stats",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
-      "position": [1000, 300]
+      "position": [1250, 300]
     }
   ],
   "connections": {
-    "Daily 6am": {"main": [[{"node": "Refresh All Entities", "type": "main", "index": 0}]]},
-    "Refresh All Entities": {"main": [[{"node": "Wire Cross-LOB Edges", "type": "main", "index": 0}]]},
-    "Wire Cross-LOB Edges": {"main": [[{"node": "Get Graph Stats", "type": "main", "index": 0}]]},
+    "Daily 6am": {"main": [[{"node": "Re-detect Communities", "type": "main", "index": 0}]]},
+    "Re-detect Communities": {"main": [[{"node": "Re-label Drifted Communities", "type": "main", "index": 0}]]},
+    "Re-label Drifted Communities": {"main": [[{"node": "Compute Community Priorities", "type": "main", "index": 0}]]},
+    "Compute Community Priorities": {"main": [[{"node": "Get Graph Stats", "type": "main", "index": 0}]]},
     "Get Graph Stats": {"main": [[{"node": "Log Stats", "type": "main", "index": 0}]]}
   },
   "settings": {"executionOrder": "v1"},

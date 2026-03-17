@@ -496,6 +496,199 @@ def classify_email_from_graph(email_id: str) -> dict:
     }
 
 
+def compute_community_priorities() -> list[dict]:
+    """Compute priority scores for all communities using graph structural signals.
+
+    Signals:
+      - Velocity: emails in last 48h (weight: 3x)
+      - Entity density: distinct business entities linked (weight: 2x)
+      - Cross-LOB reach: distinct business lines (weight: 2x)
+      - Sender concentration: fewer unique senders = more urgent (weight: 5/n)
+      - Acceleration: recent_count / week_count ratio (weight: 5x)
+    """
+    driver = _get_driver()
+
+    with driver.session() as session:
+        results = session.run("""
+            MATCH (c:Community)<-[:IN_COMMUNITY]-(e:Email)
+            WITH c, collect(e) as emails
+
+            WITH c, emails,
+                 size([e IN emails WHERE e.date > datetime() - duration({hours: 48})]) as recent_48h,
+                 size([e IN emails WHERE e.date > datetime() - duration({days: 7})]) as week_count
+
+            OPTIONAL MATCH (e_inner)-[:ABOUT]->(entity)
+            WHERE e_inner IN emails
+            WITH c, emails, recent_48h, week_count,
+                 COUNT(DISTINCT entity) as entity_count
+
+            WITH c, emails, recent_48h, week_count, entity_count,
+                 size(apoc.coll.toSet([e IN emails | e.sender])) as unique_senders,
+                 size(apoc.coll.toSet([e IN emails | e.business_line])) as lob_count
+
+            WITH c, size(emails) as total, recent_48h, week_count,
+                 entity_count, unique_senders, lob_count,
+                 (recent_48h * 3.0)
+                 + (entity_count * 2.0)
+                 + (lob_count * 2.0)
+                 + (5.0 / CASE WHEN unique_senders > 0 THEN unique_senders ELSE 1 END)
+                 + (toFloat(recent_48h) / CASE WHEN week_count > 0 THEN week_count ELSE 1 END * 5.0)
+                 as priority_score
+
+            RETURN c.id as community_id,
+                   c.name as name,
+                   c.business_line as business_line,
+                   total,
+                   recent_48h,
+                   week_count,
+                   entity_count,
+                   unique_senders,
+                   lob_count,
+                   round(priority_score * 100) / 100 as priority_score
+            ORDER BY priority_score DESC
+        """).data()
+
+    driver.close()
+
+    return results
+
+
+def check_community_drift() -> list[dict]:
+    """Identify communities that need re-labeling due to composition change.
+
+    A community needs re-labeling when:
+      - New emails since last label > 20% of community size
+      - Community has no label yet
+      - Label is older than 7 days and community has new emails
+
+    Returns list of community IDs that need re-labeling.
+    """
+    driver = _get_driver()
+
+    with driver.session() as session:
+        # Add labeled_at timestamp if not present
+        session.run("""
+            MATCH (c:Community) WHERE c.labeled_at IS NULL
+            SET c.labeled_at = datetime('1970-01-01T00:00:00Z'),
+                c.labeled_email_count = 0
+        """)
+
+        drifted = session.run("""
+            MATCH (c:Community)<-[:IN_COMMUNITY]-(e:Email)
+            WITH c, COUNT(e) as current_count
+
+            WITH c, current_count,
+                 COALESCE(c.labeled_email_count, 0) as labeled_count,
+                 COALESCE(c.labeled_at, datetime('1970-01-01T00:00:00Z')) as labeled_at
+
+            WITH c, current_count, labeled_count, labeled_at,
+                 current_count - labeled_count as new_since_label,
+                 duration.between(labeled_at, datetime()).days as days_since_label
+
+            WHERE
+                c.name IS NULL
+                OR (new_since_label > current_count * 0.2 AND current_count > 5)
+                OR (days_since_label > 7 AND new_since_label > 0)
+
+            RETURN c.id as community_id,
+                   c.name as current_name,
+                   current_count,
+                   labeled_count,
+                   new_since_label,
+                   days_since_label,
+                   CASE
+                       WHEN c.name IS NULL THEN 'unlabeled'
+                       WHEN new_since_label > current_count * 0.2 THEN 'drifted'
+                       ELSE 'stale'
+                   END as reason
+            ORDER BY new_since_label DESC
+        """).data()
+
+    driver.close()
+
+    return drifted
+
+
+def relabel_drifted_communities() -> dict:
+    """Check for drifted communities and re-label them via LLM.
+
+    Called by the daily neo4j-refresh flow. Only re-labels communities
+    that have changed significantly since last labeling.
+    """
+    drifted = check_community_drift()
+
+    if not drifted:
+        return {"relabeled": 0, "reason": "no drift detected"}
+
+    logger.info(f"Found {len(drifted)} communities needing re-label")
+
+    # Get fresh samples from drifted communities
+    driver = _get_driver()
+    community_summaries = []
+
+    with driver.session() as session:
+        for d in drifted:
+            cid = d["community_id"]
+            summary = session.run("""
+                MATCH (e:Email)-[:IN_COMMUNITY]->(c:Community {id: $cid})
+                WITH c, collect(e) as emails
+                RETURN c.id as community_id,
+                       size(emails) as email_count,
+                       [e IN emails | e.subject][0..5] as sample_subjects,
+                       [e IN emails | e.body_preview][0..3] as sample_bodies,
+                       [e IN emails | e.account][0..5] as sample_accounts
+            """, cid=cid).single()
+
+            if summary:
+                community_summaries.append(dict(summary))
+
+    driver.close()
+
+    if not community_summaries:
+        return {"relabeled": 0, "reason": "no summaries retrieved"}
+
+    # LLM labels them
+    labels = label_communities_via_llm(community_summaries)
+
+    # Apply new labels + update tracking
+    driver = _get_driver()
+    with driver.session() as session:
+        for cid_str, label in labels.items():
+            session.run("""
+                MATCH (c:Community {id: $cid})
+                SET c.business_line = $biz,
+                    c.urgency = $urgency,
+                    c.name = $name,
+                    c.labeled_at = datetime(),
+                    c.labeled_email_count = size([(e:Email)-[:IN_COMMUNITY]->(c) | e])
+                WITH c
+                MATCH (e:Email)-[:IN_COMMUNITY]->(c)
+                SET e.business_line = c.business_line,
+                    e.urgency_score = CASE WHEN e.urgency_score < c.urgency THEN c.urgency ELSE e.urgency_score END,
+                    e.action_required = CASE WHEN c.urgency >= 6 THEN true ELSE e.action_required END
+            """, cid=cid_str, biz=label.get("business_line", ""), urgency=label.get("urgency", 5), name=label.get("name", ""))
+
+    driver.close()
+
+    relabeled_names = {cid: labels.get(str(cid), {}).get("name", "?") for cid in [d["community_id"] for d in drifted]}
+
+    logger.info(f"Re-labeled {len(labels)} communities: {relabeled_names}")
+
+    return {
+        "relabeled": len(labels),
+        "communities": [
+            {
+                "id": d["community_id"],
+                "reason": d["reason"],
+                "old_name": d["current_name"],
+                "new_name": labels.get(str(d["community_id"]), {}).get("name", "?"),
+                "new_since_label": d["new_since_label"],
+            }
+            for d in drifted
+        ],
+    }
+
+
 def get_graph_stats() -> dict:
     """Return graph statistics."""
     driver = _get_driver()

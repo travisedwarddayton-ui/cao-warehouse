@@ -16,6 +16,8 @@ from email_cc.graph import (
     bulk_build_graph, add_email_to_graph, detect_communities,
     label_communities_via_llm, apply_community_labels,
     classify_email_from_graph, get_graph_stats, init_constraints,
+    compute_community_priorities, check_community_drift,
+    relabel_drifted_communities,
 )
 
 router = APIRouter(prefix="/email", tags=["email"])
@@ -445,3 +447,32 @@ def graph_classify(email_id: str):
 def graph_stats():
     """Return email graph statistics."""
     return get_graph_stats()
+
+
+@router.get("/graph/priorities")
+def graph_priorities():
+    """Compute priority scores for all communities using structural graph signals.
+
+    Signals: velocity (48h), entity density, cross-LOB reach, sender concentration, acceleration.
+    Returns communities ranked by priority score (highest = needs attention first).
+    """
+    return compute_community_priorities()
+
+
+@router.get("/graph/drift")
+def graph_drift():
+    """Check which communities need re-labeling due to composition change.
+
+    Triggers: >20% new emails since last label, unlabeled, or label older than 7 days.
+    """
+    return check_community_drift()
+
+
+@router.post("/graph/relabel")
+def graph_relabel():
+    """Re-label drifted communities via LLM. Called by daily neo4j-refresh flow.
+
+    Detects communities whose composition has changed significantly,
+    samples fresh emails, sends to LLM for new label, updates graph.
+    """
+    return relabel_drifted_communities()
