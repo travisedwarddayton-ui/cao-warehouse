@@ -1,0 +1,521 @@
+"""Email Graph — Neo4j community detection for email classification.
+
+Each email becomes a node in Neo4j with edges for:
+  - SIMILAR_TO: content similarity (from DuckDB vector search, top-5 neighbors)
+  - SENT_BY: sender contact
+  - RECEIVED_BY: which email account received it
+  - ABOUT: extracted entity references (stores, tenants, players, etc.)
+  - REPLY_TO: thread chain (via In-Reply-To / References headers)
+
+Community detection (Louvain) replaces KMeans for clustering.
+Communities are dynamic — new emails join existing communities automatically.
+
+Pipeline:
+  1. bulk_build_graph() — one-time: create all nodes + edges from DuckDB
+  2. add_email_to_graph() — per-email: add single email, wire edges, update community
+  3. detect_communities() — run Louvain, label communities via LLM
+  4. classify_from_graph() — classify email by its community membership
+"""
+
+import os
+import re
+import logging
+from datetime import datetime
+
+import httpx
+from neo4j import GraphDatabase
+
+logger = logging.getLogger(__name__)
+
+NEO4J_URI = os.environ.get("NEO4J_URI", "bolt://neo4j:7687")
+NEO4J_USER = os.environ.get("NEO4J_USER", "neo4j")
+NEO4J_PASSWORD = os.environ.get("NEO4J_PASSWORD", "cao_warehouse_2026")
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")
+
+# Entity patterns for ABOUT edges
+STORE_PATTERN = re.compile(r"store[_\s#]?(\d+)", re.IGNORECASE)
+TENANT_PATTERN = re.compile(r"T(\d{3})", re.IGNORECASE)
+PLAYER_PATTERN = re.compile(r"P(\d{3})", re.IGNORECASE)
+PROPERTY_PATTERN = re.compile(r"PROP-(\d{3})", re.IGNORECASE)
+MEMBER_PATTERN = re.compile(r"M(\d{3})", re.IGNORECASE)
+
+# Account to LOB mapping
+ACCOUNT_LOB = {
+    "carlos@lapanaderia.com": "bakery",
+    "carlos@sportsbook-pr.com": "sportsbook",
+    "carlos@devaronaproperty.com": "property",
+    "carlos@duelfitness.com": "fitness",
+    "admin@duelfitness.com": "fitness",
+    "carlos@devarona.com": "executive",
+    "carlos.devarona@gmail.com": "executive",
+}
+
+
+def _get_driver():
+    return GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+
+
+def init_constraints():
+    """Create Neo4j indexes and constraints for the email graph."""
+    driver = _get_driver()
+    with driver.session() as session:
+        constraints = [
+            "CREATE CONSTRAINT email_id IF NOT EXISTS FOR (e:Email) REQUIRE e.email_id IS UNIQUE",
+            "CREATE CONSTRAINT contact_email IF NOT EXISTS FOR (c:Contact) REQUIRE c.email IS UNIQUE",
+            "CREATE CONSTRAINT account_email IF NOT EXISTS FOR (a:Account) REQUIRE a.email IS UNIQUE",
+            "CREATE CONSTRAINT community_id IF NOT EXISTS FOR (c:Community) REQUIRE c.id IS UNIQUE",
+            "CREATE CONSTRAINT store_id IF NOT EXISTS FOR (s:Store) REQUIRE s.store_id IS UNIQUE",
+            "CREATE CONSTRAINT tenant_id IF NOT EXISTS FOR (t:Tenant) REQUIRE t.tenant_id IS UNIQUE",
+            "CREATE CONSTRAINT player_id IF NOT EXISTS FOR (p:Player) REQUIRE p.player_id IS UNIQUE",
+            "CREATE CONSTRAINT property_id IF NOT EXISTS FOR (p:Property) REQUIRE p.property_id IS UNIQUE",
+            "CREATE CONSTRAINT member_id IF NOT EXISTS FOR (m:Member) REQUIRE m.member_id IS UNIQUE",
+            "CREATE INDEX email_date IF NOT EXISTS FOR (e:Email) ON (e.date)",
+            "CREATE INDEX email_urgency IF NOT EXISTS FOR (e:Email) ON (e.urgency_score)",
+            "CREATE INDEX email_business_line IF NOT EXISTS FOR (e:Email) ON (e.business_line)",
+        ]
+        for c in constraints:
+            try:
+                session.run(c)
+            except Exception as e:
+                logger.debug(f"Constraint skipped: {e}")
+
+    driver.close()
+    logger.info("Neo4j constraints initialized")
+
+
+def extract_entities(text: str) -> list[dict]:
+    """Extract entity references from email text. Returns list of {type, id}."""
+    entities = []
+    if not text:
+        return entities
+
+    for match in STORE_PATTERN.finditer(text):
+        entities.append({"type": "Store", "id": f"store_{int(match.group(1)):02d}", "key": "store_id"})
+
+    for match in PROPERTY_PATTERN.finditer(text):
+        entities.append({"type": "Property", "id": f"PROP-{match.group(1)}", "key": "property_id"})
+
+    for match in TENANT_PATTERN.finditer(text):
+        entities.append({"type": "Tenant", "id": f"T{match.group(1)}", "key": "tenant_id"})
+
+    for match in PLAYER_PATTERN.finditer(text):
+        entities.append({"type": "Player", "id": f"P{match.group(1)}", "key": "player_id"})
+
+    for match in MEMBER_PATTERN.finditer(text):
+        entities.append({"type": "Member", "id": f"M{match.group(1)}", "key": "member_id"})
+
+    return entities
+
+
+def add_email_to_graph(email_data: dict, similar_emails: list[dict]) -> dict:
+    """Add a single email to Neo4j with all relationships.
+
+    Args:
+        email_data: dict with email_id, account, sender, subject, body_preview, date, etc.
+        similar_emails: list of {email_id, distance} from DuckDB vector search (top-5 neighbors)
+
+    Returns:
+        dict with node_id, edges_created, entities_linked, community
+    """
+    driver = _get_driver()
+    edges_created = 0
+    entities_linked = 0
+
+    with driver.session() as session:
+        # 1. Create Email node
+        session.run("""
+            MERGE (e:Email {email_id: $email_id})
+            SET e.account = $account,
+                e.sender = $sender,
+                e.subject = $subject,
+                e.body_preview = $body_preview,
+                e.date = datetime($date),
+                e.business_line = $business_line,
+                e.urgency_score = $urgency_score,
+                e.action_required = $action_required,
+                e.status = $status
+        """, **email_data)
+
+        # 2. RECEIVED_BY edge → Account node
+        account = email_data.get("account", "")
+        if account:
+            lob = ACCOUNT_LOB.get(account, "executive")
+            session.run("""
+                MERGE (a:Account {email: $account})
+                SET a.business_line = $lob
+                WITH a
+                MATCH (e:Email {email_id: $email_id})
+                MERGE (e)-[:RECEIVED_BY]->(a)
+            """, account=account, lob=lob, email_id=email_data["email_id"])
+            edges_created += 1
+
+        # 3. SENT_BY edge → Contact node
+        sender = email_data.get("sender", "")
+        if sender:
+            session.run("""
+                MERGE (c:Contact {email: $sender})
+                WITH c
+                MATCH (e:Email {email_id: $email_id})
+                MERGE (e)-[:SENT_BY]->(c)
+            """, sender=sender, email_id=email_data["email_id"])
+            edges_created += 1
+
+        # 4. SIMILAR_TO edges → neighboring emails (from vector search)
+        for neighbor in similar_emails:
+            if neighbor.get("distance", 1.0) < 0.5:  # cosine distance threshold
+                session.run("""
+                    MATCH (e1:Email {email_id: $email_id})
+                    MATCH (e2:Email {email_id: $neighbor_id})
+                    MERGE (e1)-[r:SIMILAR_TO]->(e2)
+                    SET r.score = $score
+                """,
+                    email_id=email_data["email_id"],
+                    neighbor_id=neighbor["email_id"],
+                    score=round(1.0 - neighbor["distance"], 4),
+                )
+                edges_created += 1
+
+        # 5. ABOUT edges → entity nodes (extracted from subject + body)
+        text = (email_data.get("subject", "") or "") + " " + (email_data.get("body_preview", "") or "")
+        entities = extract_entities(text)
+        for entity in entities:
+            session.run(f"""
+                MERGE (ent:{entity['type']} {{{entity['key']}: $entity_id}})
+                WITH ent
+                MATCH (e:Email {{email_id: $email_id}})
+                MERGE (e)-[:ABOUT]->(ent)
+            """, entity_id=entity["id"], email_id=email_data["email_id"])
+            entities_linked += 1
+
+    driver.close()
+
+    return {
+        "email_id": email_data["email_id"],
+        "edges_created": edges_created,
+        "entities_linked": entities_linked,
+    }
+
+
+def bulk_build_graph(db_connection) -> dict:
+    """Build the full email graph from DuckDB. One-time bootstrap.
+
+    1. Load all emails from DuckDB
+    2. For each email: find top-5 similar via vector search
+    3. Create all nodes and edges in Neo4j
+    """
+    from email_cc.embeddings import semantic_search
+
+    con = db_connection
+
+    # Get all emails
+    emails_df = con.execute("""
+        SELECT email_id, account, sender, subject, body_preview,
+               date, business_line, urgency_score, action_required, status
+        FROM email.emails
+    """).fetchdf()
+
+    if emails_df.empty:
+        return {"error": "No emails in DuckDB"}
+
+    # Initialize constraints
+    init_constraints()
+
+    total_nodes = 0
+    total_edges = 0
+    total_entities = 0
+
+    for _, row in emails_df.iterrows():
+        email_data = row.to_dict()
+
+        # Convert NaN/NaT to proper values
+        for k, v in email_data.items():
+            if isinstance(v, float) and v != v:  # NaN
+                email_data[k] = None
+
+        # Ensure date is string
+        if email_data.get("date"):
+            email_data["date"] = str(email_data["date"])
+        else:
+            email_data["date"] = datetime.utcnow().isoformat()
+
+        # Find top-5 similar emails via DuckDB vector search
+        try:
+            text = (email_data.get("subject", "") or "") + " " + (email_data.get("body_preview", "") or "")
+            neighbors = semantic_search(con, text, limit=6)  # 6 because one is self
+            # Remove self from results
+            neighbors = [n for n in neighbors if n.get("email_id") != email_data["email_id"]][:5]
+        except Exception:
+            neighbors = []
+
+        result = add_email_to_graph(email_data, neighbors)
+        total_nodes += 1
+        total_edges += result["edges_created"]
+        total_entities += result["entities_linked"]
+
+        if total_nodes % 100 == 0:
+            logger.info(f"  Processed {total_nodes}/{len(emails_df)} emails...")
+
+    logger.info(f"Graph build complete: {total_nodes} nodes, {total_edges} edges, {total_entities} entity links")
+
+    return {
+        "nodes_created": total_nodes,
+        "edges_created": total_edges,
+        "entities_linked": total_entities,
+    }
+
+
+def detect_communities() -> dict:
+    """Run Louvain community detection on the email graph.
+
+    Uses SIMILAR_TO edges for community structure.
+    Labels each community with its dominant characteristics.
+    """
+    driver = _get_driver()
+
+    with driver.session() as session:
+        # Check if GDS (Graph Data Science) is available
+        try:
+            session.run("CALL gds.version()")
+            has_gds = True
+        except Exception:
+            has_gds = False
+
+        if has_gds:
+            # Use GDS Louvain
+            try:
+                session.run("""
+                    CALL gds.graph.project('email-graph', 'Email',
+                        {SIMILAR_TO: {orientation: 'UNDIRECTED', properties: 'score'}})
+                """)
+            except Exception:
+                # Graph already exists, drop and recreate
+                try:
+                    session.run("CALL gds.graph.drop('email-graph')")
+                    session.run("""
+                        CALL gds.graph.project('email-graph', 'Email',
+                            {SIMILAR_TO: {orientation: 'UNDIRECTED', properties: 'score'}})
+                    """)
+                except Exception as e:
+                    logger.warning(f"GDS graph projection failed: {e}")
+
+            # Run Louvain
+            result = session.run("""
+                CALL gds.louvain.write('email-graph', {
+                    writeProperty: 'community_id',
+                    relationshipWeightProperty: 'score'
+                })
+                YIELD communityCount, modularity
+                RETURN communityCount, modularity
+            """).single()
+
+            community_count = result["communityCount"]
+            modularity = result["modularity"]
+
+            # Cleanup projection
+            session.run("CALL gds.graph.drop('email-graph')")
+
+        else:
+            # Fallback: use APOC community detection or simple label propagation
+            logger.info("GDS not available, using connected components as communities")
+            session.run("""
+                CALL apoc.periodic.iterate(
+                    'MATCH (e:Email) RETURN e',
+                    'WITH e
+                     OPTIONAL MATCH (e)-[:SIMILAR_TO]-(neighbor:Email)
+                     WITH e, collect(DISTINCT neighbor) as neighbors
+                     WITH e, neighbors,
+                          CASE WHEN size(neighbors) > 0
+                               THEN reduce(s = e.email_id, n IN neighbors |
+                                    CASE WHEN n.email_id < s THEN n.email_id ELSE s END)
+                               ELSE e.email_id END as component
+                     SET e.community_id = component',
+                    {batchSize: 100}
+                )
+            """)
+
+            result = session.run("""
+                MATCH (e:Email) WHERE e.community_id IS NOT NULL
+                RETURN COUNT(DISTINCT e.community_id) as communityCount
+            """).single()
+            community_count = result["communityCount"]
+            modularity = None
+
+        # Create Community nodes and link emails
+        session.run("""
+            MATCH (e:Email) WHERE e.community_id IS NOT NULL
+            WITH DISTINCT e.community_id as cid
+            MERGE (c:Community {id: cid})
+        """)
+
+        session.run("""
+            MATCH (e:Email) WHERE e.community_id IS NOT NULL
+            MATCH (c:Community {id: e.community_id})
+            MERGE (e)-[:IN_COMMUNITY]->(c)
+        """)
+
+        # Get community summaries
+        communities = session.run("""
+            MATCH (e:Email)-[:IN_COMMUNITY]->(c:Community)
+            WITH c, collect(e) as emails
+            RETURN c.id as community_id,
+                   size(emails) as email_count,
+                   [e IN emails | e.subject][0..5] as sample_subjects,
+                   [e IN emails | e.body_preview][0..3] as sample_bodies,
+                   apoc.coll.frequencies([e IN emails | e.account]) as account_dist,
+                   apoc.coll.frequencies([e IN emails | e.business_line]) as lob_dist
+            ORDER BY email_count DESC
+        """).data()
+
+    driver.close()
+
+    return {
+        "community_count": community_count,
+        "modularity": modularity,
+        "communities": communities,
+    }
+
+
+def label_communities_via_llm(communities: list[dict]) -> dict:
+    """Send community summaries to LLM for labeling. Returns label per community."""
+
+    prompt = "You are classifying email communities for a business owner with: bakery chain (~20 stores), sportsbook (Puerto Rico), rental properties, and fitness studios.\n\n"
+    prompt += "For each community, provide: business_line (bakery/sportsbook/property/fitness/executive), urgency (1-10), and a short name.\n\n"
+
+    for c in communities:
+        cid = c["community_id"]
+        count = c["email_count"]
+        subjects = c.get("sample_subjects", [])[:3]
+        prompt += f"Community {cid} ({count} emails): {subjects}\n"
+
+    prompt += "\nRespond with valid JSON only: {\"community_id\": {\"business_line\": \"...\", \"urgency\": N, \"name\": \"...\"}}\n"
+
+    try:
+        resp = httpx.post(
+            f"{OLLAMA_URL}/api/generate",
+            json={"model": "smollm2:1.7b", "prompt": prompt, "stream": False, "format": "json"},
+            timeout=120.0,
+        )
+        resp.raise_for_status()
+        import json
+        labels = json.loads(resp.json().get("response", "{}"))
+        return labels
+    except Exception as e:
+        logger.warning(f"LLM labeling failed: {e}")
+        # Fallback: label by dominant account
+        labels = {}
+        for c in communities:
+            accounts = c.get("account_dist", [])
+            top_account = accounts[0]["item"] if accounts else ""
+            lob = ACCOUNT_LOB.get(top_account, "executive")
+            labels[str(c["community_id"])] = {
+                "business_line": lob,
+                "urgency": 5,
+                "name": f"Community {c['community_id']}",
+            }
+        return labels
+
+
+def apply_community_labels(labels: dict):
+    """Write community labels to Neo4j Community nodes and propagate to Email nodes."""
+    driver = _get_driver()
+
+    with driver.session() as session:
+        for cid, label in labels.items():
+            session.run("""
+                MATCH (c:Community {id: $cid})
+                SET c.business_line = $biz,
+                    c.urgency = $urgency,
+                    c.name = $name
+            """, cid=cid, biz=label.get("business_line", ""), urgency=label.get("urgency", 5), name=label.get("name", ""))
+
+        # Propagate to emails
+        session.run("""
+            MATCH (e:Email)-[:IN_COMMUNITY]->(c:Community)
+            WHERE c.business_line IS NOT NULL
+            SET e.business_line = c.business_line,
+                e.urgency_score = CASE WHEN e.urgency_score < c.urgency THEN c.urgency ELSE e.urgency_score END,
+                e.action_required = CASE WHEN c.urgency >= 6 THEN true ELSE e.action_required END
+        """)
+
+    driver.close()
+    logger.info(f"Applied labels to {len(labels)} communities")
+
+
+def classify_email_from_graph(email_id: str) -> dict:
+    """Classify a single email based on its graph neighborhood.
+
+    Finds the email's community (via SIMILAR_TO neighbors) and returns the community label.
+    If no community yet, uses majority vote from neighbors.
+    """
+    driver = _get_driver()
+
+    with driver.session() as session:
+        # Check if email already has a community
+        result = session.run("""
+            MATCH (e:Email {email_id: $eid})-[:IN_COMMUNITY]->(c:Community)
+            RETURN c.business_line as business_line, c.urgency as urgency, c.name as name
+        """, eid=email_id).single()
+
+        if result:
+            driver.close()
+            return {
+                "email_id": email_id,
+                "method": "community",
+                "business_line": result["business_line"],
+                "urgency": result["urgency"],
+                "community_name": result["name"],
+            }
+
+        # No community — use neighbor majority vote
+        result = session.run("""
+            MATCH (e:Email {email_id: $eid})-[:SIMILAR_TO]-(neighbor:Email)
+            WHERE neighbor.business_line IS NOT NULL
+            RETURN neighbor.business_line as biz, COUNT(*) as votes,
+                   AVG(neighbor.urgency_score) as avg_urgency
+            ORDER BY votes DESC
+            LIMIT 1
+        """, eid=email_id).single()
+
+        if result:
+            driver.close()
+            return {
+                "email_id": email_id,
+                "method": "neighbor_vote",
+                "business_line": result["biz"],
+                "urgency": int(result["avg_urgency"] or 5),
+                "votes": result["votes"],
+            }
+
+    driver.close()
+
+    return {
+        "email_id": email_id,
+        "method": "unclassified",
+        "business_line": None,
+        "urgency": 5,
+    }
+
+
+def get_graph_stats() -> dict:
+    """Return graph statistics."""
+    driver = _get_driver()
+
+    with driver.session() as session:
+        stats = session.run("""
+            MATCH (e:Email) WITH COUNT(e) as emails
+            OPTIONAL MATCH (:Email)-[r:SIMILAR_TO]->() WITH emails, COUNT(r) as similarity_edges
+            OPTIONAL MATCH (:Email)-[a:ABOUT]->() WITH emails, similarity_edges, COUNT(a) as entity_edges
+            OPTIONAL MATCH (c:Community) WITH emails, similarity_edges, entity_edges, COUNT(c) as communities
+            OPTIONAL MATCH (:Contact) WITH emails, similarity_edges, entity_edges, communities, COUNT(*) as contacts
+            RETURN emails, similarity_edges, entity_edges, communities, contacts
+        """).single()
+
+    driver.close()
+
+    return {
+        "email_nodes": stats["emails"],
+        "similarity_edges": stats["similarity_edges"],
+        "entity_edges": stats["entity_edges"],
+        "communities": stats["communities"],
+        "contacts": stats["contacts"],
+    }

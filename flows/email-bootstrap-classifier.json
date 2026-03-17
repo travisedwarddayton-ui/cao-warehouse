@@ -54,10 +54,10 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://engine:8100/email/train-classifier",
-        "options": {"timeout": 300000}
+        "url": "http://engine:8100/email/graph/build",
+        "options": {"timeout": 600000}
       },
-      "name": "Cluster Embeddings (KMeans)",
+      "name": "Build Neo4j Graph",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [1250, 300]
@@ -65,13 +65,10 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://engine:8100/email/label-clusters",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({clusters: $json.clusters}) }}",
+        "url": "http://engine:8100/email/graph/label-communities",
         "options": {"timeout": 300000}
       },
-      "name": "LLM Labels Clusters",
+      "name": "Detect + Label Communities",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [1500, 300]
@@ -79,16 +76,24 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://engine:8100/email/save-classifier",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({label_map: $json.label_map}) }}",
-        "options": {"timeout": 60000}
+        "url": "http://engine:8100/email/train-classifier",
+        "options": {"timeout": 300000}
       },
-      "name": "Save Trained Classifier",
+      "name": "Train sklearn Fallback",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1750, 300]
+      "position": [1750, 200]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://engine:8100/email/graph/stats",
+        "options": {"timeout": 10000}
+      },
+      "name": "Get Graph Stats",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1750, 400]
     },
     {
       "parameters": {
@@ -97,7 +102,7 @@
             {
               "id": "done",
               "name": "status",
-              "value": "=Classifier trained and saved. Ready for daily classification.",
+              "value": "=Bootstrap complete. Nodes: {{ $('Get Graph Stats').item.json.email_nodes }}, Communities: {{ $('Get Graph Stats').item.json.communities }}, Similarity edges: {{ $('Get Graph Stats').item.json.similarity_edges }}",
               "type": "string"
             }
           ]
@@ -114,10 +119,16 @@
     "Start IMAP Stream": {"main": [[{"node": "Wait for Initial Pull", "type": "main", "index": 0}]]},
     "Wait for Initial Pull": {"main": [[{"node": "Extract All Emails", "type": "main", "index": 0}]]},
     "Extract All Emails": {"main": [[{"node": "Embed All Emails", "type": "main", "index": 0}]]},
-    "Embed All Emails": {"main": [[{"node": "Cluster Embeddings (KMeans)", "type": "main", "index": 0}]]},
-    "Cluster Embeddings (KMeans)": {"main": [[{"node": "LLM Labels Clusters", "type": "main", "index": 0}]]},
-    "LLM Labels Clusters": {"main": [[{"node": "Save Trained Classifier", "type": "main", "index": 0}]]},
-    "Save Trained Classifier": {"main": [[{"node": "Bootstrap Complete", "type": "main", "index": 0}]]}
+    "Embed All Emails": {"main": [[{"node": "Build Neo4j Graph", "type": "main", "index": 0}]]},
+    "Build Neo4j Graph": {"main": [[{"node": "Detect + Label Communities", "type": "main", "index": 0}]]},
+    "Detect + Label Communities": {
+      "main": [[
+        {"node": "Train sklearn Fallback", "type": "main", "index": 0},
+        {"node": "Get Graph Stats", "type": "main", "index": 0}
+      ]]
+    },
+    "Train sklearn Fallback": {"main": [[{"node": "Bootstrap Complete", "type": "main", "index": 0}]]},
+    "Get Graph Stats": {"main": [[{"node": "Bootstrap Complete", "type": "main", "index": 0}]]}
   },
   "settings": {"executionOrder": "v1"},
   "active": false

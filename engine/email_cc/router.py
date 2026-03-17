@@ -12,6 +12,11 @@ from email_cc.extractors.attachments import extract_attachments
 from email_cc.extractors.imap_stream import EmailStreamer
 from email_cc.classification.triage import classify_emails, generate_briefing
 from email_cc.embeddings import embed_emails, semantic_search, train_classifier, save_classifier, classify_single
+from email_cc.graph import (
+    bulk_build_graph, add_email_to_graph, detect_communities,
+    label_communities_via_llm, apply_community_labels,
+    classify_email_from_graph, get_graph_stats, init_constraints,
+)
 
 router = APIRouter(prefix="/email", tags=["email"])
 
@@ -381,3 +386,62 @@ def label_clusters(req: LabelClustersRequest):
 
 # In-memory storage for cluster results between train and save calls
 _cluster_result = None
+
+
+# --- Neo4j Graph Endpoints ---
+
+
+@router.post("/graph/build")
+def build_graph():
+    """One-time: build full email graph in Neo4j from DuckDB data."""
+    from db import get_connection
+
+    init_constraints()
+    con = get_connection()
+    result = bulk_build_graph(con)
+    con.close()
+
+    if "error" in result:
+        raise HTTPException(status_code=400, detail=result["error"])
+
+    return result
+
+
+@router.post("/graph/detect-communities")
+def communities():
+    """Run community detection on the email graph. Returns community summaries."""
+    result = detect_communities()
+    return result
+
+
+@router.post("/graph/label-communities")
+def label_communities():
+    """Auto-label communities via LLM and apply to graph."""
+    # First detect communities
+    community_result = detect_communities()
+
+    if not community_result.get("communities"):
+        raise HTTPException(status_code=400, detail="No communities found. Run /graph/build first.")
+
+    # LLM labels them
+    labels = label_communities_via_llm(community_result["communities"])
+
+    # Apply to graph
+    apply_community_labels(labels)
+
+    return {
+        "community_count": community_result["community_count"],
+        "labels": labels,
+    }
+
+
+@router.post("/graph/classify/{email_id}")
+def graph_classify(email_id: str):
+    """Classify a single email using its graph neighborhood."""
+    return classify_email_from_graph(email_id)
+
+
+@router.get("/graph/stats")
+def graph_stats():
+    """Return email graph statistics."""
+    return get_graph_stats()
