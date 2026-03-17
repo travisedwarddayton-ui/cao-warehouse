@@ -157,12 +157,55 @@ def classify_single(email_id: str, subject: str, body_preview: str) -> dict:
     }
 
 
-def train_classifier(db_connection, n_clusters: int = 20) -> dict:
+def find_optimal_k(vectors: np.ndarray, k_min: int = 5, k_max: int = 50) -> dict:
+    """Find optimal k for KMeans using silhouette score.
+
+    Tests k_min through k_max, returns the k with the highest silhouette score.
+    Also returns elbow data (inertia per k) for visualization.
+    """
+    from sklearn.cluster import KMeans
+    from sklearn.metrics import silhouette_score
+
+    k_max = min(k_max, len(vectors) - 1)
+    k_min = max(k_min, 2)
+
+    results = []
+    best_k = k_min
+    best_score = -1
+
+    logger.info(f"Finding optimal k ({k_min}-{k_max}) for {len(vectors)} embeddings...")
+
+    for k in range(k_min, k_max + 1, 2):  # step by 2 for speed
+        km = KMeans(n_clusters=k, random_state=42, n_init=5, max_iter=100)
+        labels = km.fit_predict(vectors)
+        score = silhouette_score(vectors, labels, sample_size=min(5000, len(vectors)))
+        inertia = km.inertia_
+
+        results.append({"k": k, "silhouette": round(score, 4), "inertia": round(inertia, 2)})
+        logger.info(f"  k={k}: silhouette={score:.4f}, inertia={inertia:.0f}")
+
+        if score > best_score:
+            best_score = score
+            best_k = k
+
+    logger.info(f"Optimal k={best_k} (silhouette={best_score:.4f})")
+
+    return {
+        "optimal_k": best_k,
+        "best_silhouette": round(best_score, 4),
+        "results": results,
+    }
+
+
+def train_classifier(db_connection, n_clusters: int = None) -> dict:
     """Train email classifier from clustered embeddings. Call after bulk embed.
 
-    1. KMeans cluster all embeddings
-    2. Returns cluster samples for LLM labeling (caller sends to LLM)
-    3. After LLM labels, call save_classifier() with the label map
+    If n_clusters is None, automatically finds optimal k using silhouette score.
+
+    1. Find optimal k (or use provided)
+    2. KMeans cluster all embeddings
+    3. Returns cluster samples for LLM labeling (caller sends to LLM)
+    4. After LLM labels, call save_classifier() with the label map
     """
     from sklearn.cluster import KMeans
 
@@ -179,6 +222,14 @@ def train_classifier(db_connection, n_clusters: int = 20) -> dict:
         return {"error": "No embeddings to cluster"}
 
     vectors = np.array(df["embedding"].tolist())
+
+    # Find optimal k if not specified
+    if n_clusters is None:
+        k_result = find_optimal_k(vectors)
+        n_clusters = k_result["optimal_k"]
+    else:
+        k_result = None
+
     n_clusters = min(n_clusters, len(vectors))
 
     logger.info(f"Clustering {len(vectors)} embeddings into {n_clusters} clusters...")
@@ -201,6 +252,7 @@ def train_classifier(db_connection, n_clusters: int = 20) -> dict:
         "n_clusters": n_clusters,
         "total_emails": len(vectors),
         "clusters": clusters,
+        "k_selection": k_result,  # None if k was manually specified
         "kmeans_model": kmeans,
         "vectors": vectors,
         "labels": labels,

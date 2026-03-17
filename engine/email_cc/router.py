@@ -293,6 +293,7 @@ def train():
     return {
         "n_clusters": result["n_clusters"],
         "total_emails": result["total_emails"],
+        "k_selection": result.get("k_selection"),
         "clusters": result["clusters"],
     }
 
