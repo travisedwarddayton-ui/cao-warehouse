@@ -278,6 +278,91 @@ graph LR
 | Escalation patterns | Not representable | Path query across time-ordered email chains |
 | Cross-LOB connections | Flat label | `(:Email)-[:ABOUT]->(:Store)` links to bakery entity graph |
 
+### Document Intelligence (Attachments)
+
+Attachments (PDFs, DOCX, XLSX) go through a chunking + embedding pipeline so Carlos can search document content by meaning — "find the lease with the early termination clause" finds the specific paragraph, not just the file.
+
+```mermaid
+graph TB
+    subgraph INPUT["Attachment Arrives"]
+        FILE["Lease_Amendment.pdf<br/>15 pages, 245KB"]
+    end
+
+    subgraph EXTRACT["Text Extraction"]
+        PDF["PyMuPDF<br/>page-by-page text"]
+    end
+
+    subgraph CHUNK["Chunking"]
+        C1["Chunk 1<br/>page 1, pos 0<br/>500 tokens"]
+        C2["Chunk 2<br/>page 1, pos 1<br/>500 tokens<br/>(100 overlap)"]
+        C3["Chunk 3<br/>page 2, pos 2<br/>500 tokens"]
+        CN["...<br/>Chunk 30"]
+    end
+
+    subgraph EMBED["Embed Each Chunk"]
+        V1["384-dim vector"]
+        V2["384-dim vector"]
+        V3["384-dim vector"]
+        VN["384-dim vector"]
+    end
+
+    subgraph NEO["Neo4j Graph"]
+        ATT["(:Attachment)<br/>filename, pages"]
+        CH1["(:Chunk {embedding})<br/>text, page 1"]
+        CH2["(:Chunk {embedding})<br/>text, page 1"]
+        CH3["(:Chunk {embedding})<br/>text, page 2"]
+        CHN["(:Chunk {embedding})<br/>text, page 8"]
+        ENT["(:Store), (:Property)<br/>entity nodes"]
+    end
+
+    FILE --> PDF
+    PDF --> C1 & C2 & C3 & CN
+    C1 --> V1 --> CH1
+    C2 --> V2 --> CH2
+    C3 --> V3 --> CH3
+    CN --> VN --> CHN
+    ATT -->|HAS_CHUNK| CH1 & CH2 & CH3 & CHN
+    CH1 -->|NEXT_CHUNK| CH2 -->|NEXT_CHUNK| CH3
+    CH1 & CH3 -->|ABOUT| ENT
+
+    style INPUT fill:#374151,color:#fff
+    style EXTRACT fill:#336791,color:#fff
+    style CHUNK fill:#7c3aed,color:#fff
+    style EMBED fill:#dc2626,color:#fff
+    style NEO fill:#018bff,color:#fff
+```
+
+**Three storage layers, each does one job:**
+
+| What | Where | Why |
+|------|-------|-----|
+| Raw PDF bytes | Docker volume `/app/data/email/attachments/` | Neo4j and DuckDB are not file stores |
+| Metadata (filename, type, size, pages) | DuckDB `email.attachments` | Source of truth, SQL queryable |
+| Chunks + embeddings | Neo4j `:Chunk` nodes with vector index | Semantic search + graph traversal in one Cypher query |
+
+**Why chunks, not one embedding per document?**
+
+A 15-page lease compressed into one 384-dim vector loses too much meaning — you can't distinguish the termination clause from the rent schedule. Chunking at 500 tokens preserves precise meaning per section, so vector search returns the exact paragraph Carlos needs.
+
+**Semantic search over attachments:**
+
+```cypher
+// "Find the lease with the early termination clause"
+CALL db.index.vector.queryNodes('chunk_embedding', 5, $queryVec)
+YIELD node AS chunk, score
+MATCH (att:Attachment)-[:HAS_CHUNK]->(chunk)
+MATCH (email:Email)-[:HAS_ATTACHMENT]->(att)
+OPTIONAL MATCH (chunk)-[:ABOUT]->(entity)
+RETURN chunk.text, chunk.page, score,
+       att.filename, email.sender, email.date,
+       collect(DISTINCT entity) AS entities
+// → "Page 3: ...early termination clause allows either party
+//    to terminate with 90 days written notice..."
+//    from Lease_Amendment_CoralGables.pdf
+//    sent by landlord@coral-gables.com
+//    linked to Store:store_05, Property:PROP-003
+```
+
 ### Entity Extraction
 
 When an email is added to the graph, the engine scans subject and body for entity references and creates `ABOUT` edges:
