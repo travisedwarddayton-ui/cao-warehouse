@@ -60,7 +60,7 @@ services:
       - neo4j_data:/data
     environment:
       - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD:-cao_warehouse_2026}
-      - NEO4J_PLUGINS=["apoc"]
+      - NEO4J_PLUGINS=["apoc","graph-data-science"]
     healthcheck:
       test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "${NEO4J_PASSWORD:-cao_warehouse_2026}", "RETURN 1"]
       interval: 10s
