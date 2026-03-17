@@ -42,6 +42,10 @@ class ClusterLabelRequest(BaseModel):
     label_map: dict  # {cluster_id: {"business_line": "...", "urgency": N, "name": "..."}}
 
 
+class LabelClustersRequest(BaseModel):
+    clusters: dict  # from /train-classifier response
+
+
 @router.get("/health")
 def health():
     stream_status = _streamer.status() if _streamer else []
@@ -178,6 +182,65 @@ def get_results(target_date: date):
 # --- Embedding & Semantic Search Endpoints ---
 
 
+@router.post("/classify-smart")
+def classify_smart(req: ClassifyRequest):
+    """Smart classification: uses trained sklearn classifier if available, falls back to keyword triage."""
+    from db import get_connection
+    import os
+
+    target = req.target_date or date.today()
+    classifier_path = "/app/data/db/email_classifier.pkl"
+
+    if os.path.exists(classifier_path):
+        # Trained classifier exists — use embedding-based classification
+        con = get_connection()
+        unclassified = con.execute(f"""
+            SELECT e.email_id, e.subject, e.body_preview
+            FROM email.emails e
+            WHERE e.urgency_score = 0 OR e.business_line = '' OR e.business_line IS NULL
+        """).fetchdf()
+
+        classified_count = 0
+        action_count = 0
+
+        for _, row in unclassified.iterrows():
+            result = classify_single(row["email_id"], row["subject"], row["body_preview"])
+            if result and result["confidence"] > 0.5:
+                con.execute("""
+                    UPDATE email.emails
+                    SET business_line = ?, urgency_score = ?,
+                        action_required = CASE WHEN ? >= 6 THEN true ELSE false END
+                    WHERE email_id = ?
+                """, [result["business_line"], result["urgency"], result["urgency"], row["email_id"]])
+                classified_count += 1
+                if result["urgency"] >= 6:
+                    action_count += 1
+
+        con.close()
+
+        return {
+            "lob": "email",
+            "target_date": str(target),
+            "method": "trained_classifier",
+            "classified": classified_count,
+            "action_required_count": action_count,
+        }
+    else:
+        # No classifier yet — fall back to keyword triage
+        results = classify_emails(target, DATA_DIR)
+        briefing = generate_briefing(target, DATA_DIR)
+
+        return {
+            "lob": "email",
+            "target_date": str(target),
+            "method": "keyword_triage",
+            "classified": results["total"],
+            "action_required_count": results["action_required_count"],
+            "by_urgency": results["by_urgency"],
+            "by_business_line": results["by_business_line"],
+        }
+
+
 @router.post("/embed")
 def embed():
     """Embed all unembedded emails in the warehouse. Run after extract."""
@@ -249,6 +312,70 @@ def save_labels(req: ClusterLabelRequest):
     _cluster_result = None
 
     return {"status": "classifier_saved"}
+
+
+@router.post("/label-clusters")
+def label_clusters(req: LabelClustersRequest):
+    """Send cluster samples to LLM for automatic labeling. Returns label_map for /save-classifier."""
+    import httpx
+
+    ollama_url = os.environ.get("OLLAMA_URL", "http://ollama:11434")
+    clusters = req.clusters
+
+    prompt = "You are classifying email clusters for a business owner who runs a bakery chain (~20 stores), a sportsbook in Puerto Rico, rental properties, and fitness studios.\n\n"
+    prompt += "For each cluster below, provide:\n- business_line: one of bakery, sportsbook, property, fitness, executive\n- urgency: 1-10 (10=most urgent)\n- name: short description of what these emails are about\n\n"
+
+    for cid, info in clusters.items():
+        prompt += f"Cluster {cid} ({info['count']} emails):\n"
+        prompt += f"  Sample subjects: {info['sample_subjects'][:3]}\n"
+        prompt += f"  Sample bodies: {info.get('sample_bodies', [])[:2]}\n"
+        prompt += f"  Top accounts: {info.get('sample_accounts', {})}\n\n"
+
+    prompt += "\nRespond with valid JSON only. Format:\n"
+    prompt += '{"0": {"business_line": "bakery", "urgency": 6, "name": "POS daily reports"}, "1": {...}, ...}\n'
+
+    try:
+        resp = httpx.post(
+            f"{ollama_url}/api/generate",
+            json={
+                "model": "smollm2:1.7b",
+                "prompt": prompt,
+                "stream": False,
+                "format": "json",
+            },
+            timeout=120.0,
+        )
+        resp.raise_for_status()
+        result = resp.json()
+        label_text = result.get("response", "{}")
+
+        import json as json_mod
+        label_map = json_mod.loads(label_text)
+
+        return {"label_map": label_map}
+
+    except Exception as e:
+        # Fallback: auto-label based on account distribution
+        label_map = {}
+        account_to_lob = {
+            "carlos@lapanaderia.com": "bakery",
+            "carlos@sportsbook-pr.com": "sportsbook",
+            "carlos@devaronaproperty.com": "property",
+            "carlos@duelfitness.com": "fitness",
+            "admin@duelfitness.com": "fitness",
+            "carlos@devarona.com": "executive",
+            "carlos.devarona@gmail.com": "executive",
+        }
+        for cid, info in clusters.items():
+            top_account = max(info.get("sample_accounts", {}), key=info.get("sample_accounts", {}).get, default="")
+            biz_line = account_to_lob.get(top_account, "executive")
+            label_map[str(cid)] = {
+                "business_line": biz_line,
+                "urgency": 5,
+                "name": f"Cluster {cid}",
+            }
+
+        return {"label_map": label_map, "fallback": True, "error": str(e)}
 
 
 # In-memory storage for cluster results between train and save calls

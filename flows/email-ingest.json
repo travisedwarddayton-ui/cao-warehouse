@@ -37,10 +37,10 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://engine:8100/email/classify",
+        "url": "http://engine:8100/email/classify-smart",
         "options": {"timeout": 120000}
       },
-      "name": "Classify Emails",
+      "name": "Smart Classify",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [750, 300]
@@ -78,7 +78,7 @@
             {
               "id": "alert-msg",
               "name": "alert_message",
-              "value": "=URGENT: {{ $json.action_required_count }} emails need attention. Top urgency items classified.",
+              "value": "=URGENT: {{ $json.action_required_count }} emails need attention. Method: {{ $json.method || 'keyword' }}",
               "type": "string"
             }
           ]
@@ -100,8 +100,8 @@
   "connections": {
     "Every 5 Minutes": {"main": [[{"node": "Extract Emails", "type": "main", "index": 0}]]},
     "Extract Emails": {"main": [[{"node": "Embed Emails", "type": "main", "index": 0}]]},
-    "Embed Emails": {"main": [[{"node": "Classify Emails", "type": "main", "index": 0}]]},
-    "Classify Emails": {"main": [[{"node": "Has Urgent Items?", "type": "main", "index": 0}]]},
+    "Embed Emails": {"main": [[{"node": "Smart Classify", "type": "main", "index": 0}]]},
+    "Smart Classify": {"main": [[{"node": "Has Urgent Items?", "type": "main", "index": 0}]]},
     "Has Urgent Items?": {
       "main": [
         [{"node": "Prepare Alert", "type": "main", "index": 0}],

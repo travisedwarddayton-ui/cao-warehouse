@@ -1,0 +1,124 @@
+{
+  "name": "email-bootstrap-classifier",
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/stream/start",
+        "options": {"timeout": 30000}
+      },
+      "name": "Start IMAP Stream",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "amount": 60,
+        "unit": "seconds"
+      },
+      "name": "Wait for Initial Pull",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [500, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/extract",
+        "options": {"timeout": 600000}
+      },
+      "name": "Extract All Emails",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [750, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/embed",
+        "options": {"timeout": 600000}
+      },
+      "name": "Embed All Emails",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1000, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/train-classifier",
+        "options": {"timeout": 300000}
+      },
+      "name": "Cluster Embeddings (KMeans)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1250, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/label-clusters",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({clusters: $json.clusters}) }}",
+        "options": {"timeout": 300000}
+      },
+      "name": "LLM Labels Clusters",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1500, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/save-classifier",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({label_map: $json.label_map}) }}",
+        "options": {"timeout": 60000}
+      },
+      "name": "Save Trained Classifier",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1750, 300]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "done",
+              "name": "status",
+              "value": "=Classifier trained and saved. Ready for daily classification.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "name": "Bootstrap Complete",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [2000, 300]
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {"main": [[{"node": "Start IMAP Stream", "type": "main", "index": 0}]]},
+    "Start IMAP Stream": {"main": [[{"node": "Wait for Initial Pull", "type": "main", "index": 0}]]},
+    "Wait for Initial Pull": {"main": [[{"node": "Extract All Emails", "type": "main", "index": 0}]]},
+    "Extract All Emails": {"main": [[{"node": "Embed All Emails", "type": "main", "index": 0}]]},
+    "Embed All Emails": {"main": [[{"node": "Cluster Embeddings (KMeans)", "type": "main", "index": 0}]]},
+    "Cluster Embeddings (KMeans)": {"main": [[{"node": "LLM Labels Clusters", "type": "main", "index": 0}]]},
+    "LLM Labels Clusters": {"main": [[{"node": "Save Trained Classifier", "type": "main", "index": 0}]]},
+    "Save Trained Classifier": {"main": [[{"node": "Bootstrap Complete", "type": "main", "index": 0}]]}
+  },
+  "settings": {"executionOrder": "v1"},
+  "active": false
+}
