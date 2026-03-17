@@ -100,9 +100,32 @@ def init_constraints():
                     }}
                 }}
             """)
-            logger.info(f"Neo4j vector index created (dim={VECTOR_DIM}, metric={VECTOR_SIMILARITY})")
+            logger.info(f"Neo4j email vector index created (dim={VECTOR_DIM}, metric={VECTOR_SIMILARITY})")
         except Exception as e:
-            logger.debug(f"Vector index skipped (may already exist): {e}")
+            logger.debug(f"Email vector index skipped (may already exist): {e}")
+
+        # Create vector index on Chunk.embedding for document semantic search
+        try:
+            session.run(f"""
+                CREATE VECTOR INDEX chunk_embedding IF NOT EXISTS
+                FOR (c:Chunk) ON (c.embedding)
+                OPTIONS {{
+                    indexConfig: {{
+                        `vector.dimensions`: {VECTOR_DIM},
+                        `vector.similarity_function`: '{VECTOR_SIMILARITY}'
+                    }}
+                }}
+            """)
+            logger.info(f"Neo4j chunk vector index created (dim={VECTOR_DIM}, metric={VECTOR_SIMILARITY})")
+        except Exception as e:
+            logger.debug(f"Chunk vector index skipped (may already exist): {e}")
+
+        # Constraints for attachment and chunk nodes
+        try:
+            session.run("CREATE CONSTRAINT attachment_id IF NOT EXISTS FOR (a:Attachment) REQUIRE a.attachment_id IS UNIQUE")
+            session.run("CREATE CONSTRAINT chunk_id IF NOT EXISTS FOR (c:Chunk) REQUIRE c.chunk_id IS UNIQUE")
+        except Exception as e:
+            logger.debug(f"Attachment/chunk constraints skipped: {e}")
 
     driver.close()
     logger.info("Neo4j constraints + vector index initialized")

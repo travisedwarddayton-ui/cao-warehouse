@@ -12,6 +12,7 @@ from email_cc.extractors.attachments import extract_attachments
 from email_cc.extractors.imap_stream import EmailStreamer
 from email_cc.classification.triage import classify_emails, generate_briefing
 from email_cc.embeddings import embed_emails, semantic_search, train_classifier, save_classifier, classify_single
+from email_cc.attachments_graph import process_attachment, search_attachments
 from email_cc.graph import (
     bulk_build_graph, add_email_to_graph, detect_communities,
     label_communities_via_llm, apply_community_labels,
@@ -470,6 +471,32 @@ def graph_drift():
     Triggers: >20% new emails since last label, unlabeled, or label older than 7 days.
     """
     return check_community_drift()
+
+
+@router.post("/graph/process-attachment")
+def graph_process_attachment(attachment_id: str, email_id: str, file_path: str,
+                              file_type: str, filename: str):
+    """Extract text from attachment, chunk, embed, and add to Neo4j graph.
+
+    Creates (:Attachment) node with (:Chunk) children, each with embedding on node.
+    Chunks are linked with NEXT_CHUNK edges (reading order) and ABOUT edges (entities).
+    """
+    result = process_attachment(attachment_id, email_id, file_path, file_type, filename)
+    return result
+
+
+@router.post("/graph/search-attachments")
+def graph_search_attachments(req: SearchRequest):
+    """Semantic search over document chunks via Neo4j vector index.
+
+    Finds the specific paragraph/page that matches, not just the document.
+    Returns chunk text, page number, filename, source email, and linked entities.
+    """
+    from email_cc.embeddings import embed_text
+
+    query_vec = embed_text(req.query)
+    results = search_attachments(query_vec, req.limit)
+    return {"query": req.query, "count": len(results), "results": results}
 
 
 @router.post("/graph/relabel")
