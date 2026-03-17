@@ -79,76 +79,192 @@ Each email is a node in Neo4j because emails are **relationship-rich objects**, 
 - **Cross-LOB intelligence** — "3 emails from the same landlord in 48 hours about Store #5" is a graph pattern, not a vector query
 - **Escalation detection** — path queries surface patterns that flat classification misses
 
-## Email Classification Architecture
+## Email Intelligence Pipeline
 
-This is the most complex subsystem. Three classification tiers with automatic fallback:
+The email system is the most complex subsystem — it combines IMAP ingestion, vector embeddings, graph-based community detection, and LLM narration into a single pipeline. Every technology in the stack has a specific role at a specific stage.
+
+### Complete Data Journey: Email → Intelligence
+
+This diagram shows the full lifecycle of an email from arrival to actionable intelligence, including every technology and data format transformation along the way.
 
 ```mermaid
 graph TB
-    subgraph INGEST["1. Ingest (n8n: email-ingest, every 5 min)"]
-        IMAP["IMAP IDLE push<br/>7 accounts"]
-        PARSE["Parse email<br/>subject, body, sender,<br/>attachments, message-id"]
-        DUCKDB_INSERT["DuckDB: INSERT INTO<br/>email.emails"]
+    subgraph STAGE1["Stage 1: IMAP Ingestion"]
+        direction LR
+        IMAP["📧 IMAP IDLE<br/>7 accounts<br/>carlos@devarona.com<br/>carlos@lapanaderia.com<br/>carlos@sportsbook-pr.com<br/>carlos@devaronaproperty.com<br/>carlos@duelfitness.com<br/>admin@duelfitness.com<br/>carlos.devarona@gmail.com"]
+        PARSE["Parse RFC 2822<br/>→ email_id<br/>→ sender<br/>→ subject<br/>→ body_preview (200 chars)<br/>→ message_id (dedup)<br/>→ attachments"]
     end
 
-    subgraph EMBED["2. Embed (engine: sentence-transformer)"]
-        ST_EMBED["all-MiniLM-L6-v2<br/>subject + body_preview<br/>→ 384-dim vector"]
-        DUCKDB_VEC["DuckDB: INSERT INTO<br/>email.embeddings<br/>(HNSW indexed)"]
+    subgraph STAGE2["Stage 2: DuckDB — Structured Storage"]
+        direction LR
+        DUCK_INSERT[("INSERT INTO<br/>email.emails<br/>─────────────<br/>Structured fields<br/>PK: email_id<br/>FK: account → email.accounts<br/>Annotated columns")]
+        DUCK_SCHEMA["Schema metadata:<br/>information_schema<br/>PK/FK constraints<br/>COMMENT ON COLUMN<br/>(agent reads these)"]
     end
 
-    subgraph GRAPH_BUILD["3. Graph Build (engine → Neo4j)"]
-        NEIGHBORS["DuckDB vector search:<br/>find top-5 similar emails<br/>(cosine distance < 0.5)"]
-        NEO_NODE["Create (:Email) node"]
-        NEO_SIMILAR["SIMILAR_TO edges<br/>→ 5 nearest neighbors"]
-        NEO_SENT["SENT_BY edge<br/>→ (:Contact) node"]
-        NEO_RECV["RECEIVED_BY edge<br/>→ (:Account) node"]
-        NEO_ABOUT["ABOUT edges<br/>→ (:Store), (:Tenant),<br/>(:Player), (:Member)"]
+    subgraph STAGE3["Stage 3: Embedding — Semantic Vectors"]
+        direction LR
+        ST["sentence-transformers<br/>all-MiniLM-L6-v2<br/>(80MB model, in-process)"]
+        ENCODE["Encode:<br/>subject + body_preview<br/>→ 384-dim float vector<br/>normalized (unit length)"]
+        DUCK_VEC[("INSERT INTO<br/>email.embeddings<br/>─────────────<br/>FLOAT[384] column<br/>HNSW indexed<br/>(cosine metric)")]
     end
 
-    subgraph CLASSIFY["4. Classify (3-tier fallback)"]
-        TIER1["Tier 1: Graph community<br/>Neighbor majority vote<br/>(instant, no LLM)"]
-        TIER2["Tier 2: sklearn classifier<br/>Embedding → LogisticRegression<br/>(<1ms, no LLM)"]
-        TIER3["Tier 3: Keyword triage<br/>Pattern matching on<br/>subject + body"]
+    subgraph STAGE4["Stage 4: Arrow — Zero-Copy Transfer"]
+        direction LR
+        ARROW["DuckDB fetch_arrow_table()<br/>─────────────<br/>Zero-copy memory mapping<br/>No pandas overhead<br/>No serialization<br/>Columnar format"]
+        BATCH["Arrow batches<br/>1000 rows each<br/>→ .to_pylist()<br/>→ Cypher UNWIND $rows"]
+        VEC_SEARCH["DuckDB HNSW search:<br/>array_cosine_distance()<br/>→ top-5 neighbors<br/>per email<br/>(distance < 0.5)"]
     end
 
-    subgraph ALERT["5. Alert (n8n delivers)"]
-        CHECK{"urgency >= 8?"}
-        WA_ALERT["WhatsApp → Carlos"]
-        QUEUE["Queue for morning briefing"]
+    subgraph STAGE5["Stage 5: Neo4j — Graph Construction"]
+        direction TB
+        subgraph NODES["Nodes (batch UNWIND)"]
+            N_EMAIL["(:Email)<br/>email_id, subject,<br/>sender, date, urgency"]
+            N_CONTACT["(:Contact)<br/>email address"]
+            N_ACCOUNT["(:Account)<br/>email, business_line"]
+            N_ENTITY["(:Store) (:Tenant)<br/>(:Player) (:Member)<br/>(:Property)"]
+        end
+        subgraph EDGES["Edges"]
+            E_SIMILAR["SIMILAR_TO<br/>{score: 0.0-1.0}<br/>from vector search"]
+            E_SENT["SENT_BY<br/>who sent it"]
+            E_RECV["RECEIVED_BY<br/>which account"]
+            E_ABOUT["ABOUT<br/>entity references<br/>(regex extraction)"]
+        end
     end
 
-    IMAP --> PARSE --> DUCKDB_INSERT --> ST_EMBED --> DUCKDB_VEC
-    DUCKDB_VEC --> NEIGHBORS --> NEO_NODE
-    NEO_NODE --> NEO_SIMILAR & NEO_SENT & NEO_RECV & NEO_ABOUT
-    NEO_SIMILAR --> TIER1
+    subgraph STAGE6["Stage 6: Neo4j — Community Detection"]
+        direction LR
+        LOUVAIN["Louvain algorithm<br/>─────────────<br/>Finds dense subgraphs<br/>in SIMILAR_TO network<br/>No k required<br/>Communities are emergent"]
+        COMMUNITY["(:Community) nodes<br/>─────────────<br/>id, name, business_line<br/>urgency, labeled_at<br/>labeled_email_count"]
+        IN_COMM["(:Email)-[:IN_COMMUNITY]<br/>→ (:Community)<br/>Every email belongs<br/>to exactly one"]
+    end
+
+    subgraph STAGE7["Stage 7: Community Intelligence"]
+        direction TB
+        subgraph PRIORITY["Priority (structural — no LLM)"]
+            P_VEL["Velocity<br/>emails in last 48h<br/>(weight: 3x)"]
+            P_ENT["Entity density<br/>linked stores/tenants<br/>(weight: 2x)"]
+            P_LOB["Cross-LOB reach<br/>business lines touched<br/>(weight: 2x)"]
+            P_SEND["Sender concentration<br/>fewer senders = urgent<br/>(weight: 5/n)"]
+            P_ACC["Acceleration<br/>48h / 7d ratio<br/>(weight: 5x)"]
+        end
+        subgraph SEMANTIC["Meaning (LLM — periodic)"]
+            SAMPLE["Sample 3-5 subjects<br/>from community"]
+            LLM_LABEL["smollm2:1.7b<br/>→ business_line<br/>→ urgency (1-10)<br/>→ name (description)"]
+            DRIFT["Drift detection:<br/>relabel when >20%<br/>new emails since<br/>last labeling"]
+        end
+    end
+
+    subgraph STAGE8["Stage 8: Classification + Delivery"]
+        direction LR
+        TIER1["Tier 1: Community vote<br/>─────────────<br/>Neighbor majority<br/>via SIMILAR_TO edges<br/>Instant, no LLM"]
+        TIER2["Tier 2: sklearn<br/>─────────────<br/>LogisticRegression<br/>on embedding vector<br/><1ms, no LLM"]
+        TIER3["Tier 3: Keywords<br/>─────────────<br/>Pattern matching<br/>subject + body<br/>Fallback only"]
+        DELIVER["n8n delivers:<br/>urgency >= 8 → WhatsApp<br/>flagged → Email to Amy<br/>all → Morning briefing"]
+    end
+
+    IMAP -->|"RFC 2822 bytes"| PARSE
+    PARSE -->|"structured dict"| DUCK_INSERT
+    DUCK_INSERT --> DUCK_SCHEMA
+    DUCK_INSERT -->|"text fields"| ST
+    ST --> ENCODE -->|"float[384]"| DUCK_VEC
+
+    DUCK_INSERT -->|"fetch_arrow_table()"| ARROW
+    DUCK_VEC -->|"HNSW query"| VEC_SEARCH
+    ARROW -->|"1000-row batches"| BATCH
+    BATCH -->|"UNWIND $rows"| N_EMAIL & N_CONTACT & N_ACCOUNT
+    VEC_SEARCH -->|"UNWIND $edges"| E_SIMILAR
+    N_EMAIL --> E_SENT & E_RECV & E_ABOUT
+    PARSE -->|"regex entity<br/>extraction"| N_ENTITY
+    N_ENTITY --> E_ABOUT
+
+    E_SIMILAR -->|"graph topology"| LOUVAIN
+    LOUVAIN --> COMMUNITY --> IN_COMM
+
+    COMMUNITY --> P_VEL & P_ENT & P_LOB & P_SEND & P_ACC
+    COMMUNITY --> SAMPLE --> LLM_LABEL
+    LLM_LABEL --> DRIFT
+
+    IN_COMM --> TIER1
     TIER1 -->|"no community"| TIER2
-    TIER2 -->|"no classifier"| TIER3
-    TIER1 & TIER2 & TIER3 --> CHECK
-    CHECK -->|"yes"| WA_ALERT
-    CHECK -->|"no"| QUEUE
+    TIER2 -->|"no model"| TIER3
+    TIER1 & TIER2 & TIER3 --> DELIVER
 
+    style STAGE1 fill:#374151,color:#fff
+    style STAGE2 fill:#336791,color:#fff
+    style STAGE3 fill:#7c3aed,color:#fff
+    style STAGE4 fill:#dc2626,color:#fff
+    style STAGE5 fill:#018bff,color:#fff
+    style STAGE6 fill:#0891b2,color:#fff
+    style STAGE7 fill:#059669,color:#fff
+    style STAGE8 fill:#d97706,color:#fff
     style TIER1 fill:#16a34a,color:#fff
     style TIER2 fill:#ca8a04,color:#fff
     style TIER3 fill:#dc2626,color:#fff
 ```
 
+### Stage-by-Stage Explanation
+
+| Stage | Technology | Data Format | What Happens | Why This Tool |
+|-------|-----------|-------------|-------------|---------------|
+| **1. Ingest** | IMAP IDLE | RFC 2822 bytes | Push-based email delivery from 7 accounts. Parsed into structured fields. | IMAP IDLE = push, not poll. Instant delivery. |
+| **2. Store** | DuckDB | SQL tables | Structured INSERT with PK/FK constraints and column annotations. Source of truth. | DuckDB = single store for structured + vectors. Schema metadata guides the graph agent. |
+| **3. Embed** | sentence-transformers | float[384] | Subject + body encoded into dense vector. Stored in DuckDB with HNSW index. | all-MiniLM-L6-v2: 80MB, 500 emails/sec, runs in-process. No external API call. |
+| **4. Transfer** | Apache Arrow | Arrow IPC batches | DuckDB `fetch_arrow_table()` → zero-copy columnar batches of 1000 rows. HNSW vector search finds top-5 neighbors per email. | Arrow eliminates serialization. 50K emails transfer in seconds, not minutes. |
+| **5. Graph** | Neo4j | Cypher UNWIND | Batch create nodes (Email, Contact, Account, Entity) and edges (SIMILAR_TO, SENT_BY, RECEIVED_BY, ABOUT). | Neo4j stores relationships as first-class citizens. SIMILAR_TO edges from vectors, ABOUT edges from entity extraction. |
+| **6. Communities** | Neo4j Louvain | Graph partitions | Louvain algorithm finds dense subgraphs in the SIMILAR_TO network. Communities emerge — no k parameter needed. | Graph topology determines groupings, not vector-space distance. Multi-dimensional: content + sender + entities. |
+| **7. Intelligence** | Cypher + LLM | Priority scores + labels | **Priority**: 5 structural signals computed via Cypher (velocity, density, cross-LOB, concentration, acceleration). **Meaning**: LLM labels each community from samples. **Drift**: re-labels when composition changes >20%. | Priority is deterministic (graph). Meaning is semantic (LLM). Separation ensures priority is always correct even if LLM is slow. |
+| **8. Classify** | 3-tier fallback | Classification result | Tier 1: graph community neighbor vote. Tier 2: sklearn on embedding. Tier 3: keyword pattern matching. Result delivered via n8n. | Cascading fallback ensures every email gets classified. Tier 1 is best (graph-aware), Tier 3 is worst (keywords only). |
+
 ### Bootstrap Pipeline (one-time, 50K+ email backlog)
 
-The bootstrap flow runs once when Carlos's email accounts are first connected. It processes the entire historical backlog and builds the initial graph.
+The bootstrap flow runs once when Carlos's email accounts are first connected. It processes the entire historical backlog, builds the graph, and establishes the initial communities. All subsequent emails integrate dynamically.
 
 ```mermaid
 graph LR
-    TRIGGER["Manual trigger"]
-    IMAP["Start IMAP streams<br/>(7 accounts)"]
-    EXTRACT["Extract all emails<br/>→ DuckDB"]
-    EMBED["Embed all emails<br/>sentence-transformer<br/>(~500 emails/sec)"]
-    BUILD["Build Neo4j graph<br/>Each email → node<br/>+ 5 SIMILAR_TO edges<br/>+ SENT_BY, ABOUT edges"]
-    DETECT["Louvain community<br/>detection<br/>(finds natural groupings)"]
-    LABEL["LLM labels each<br/>community once<br/>(smollm2, ~20 calls)"]
-    TRAIN["Train sklearn<br/>fallback classifier<br/>(auto-selects optimal k<br/>via silhouette score)"]
-    DONE["Bootstrap complete<br/>Graph ready for<br/>daily classification"]
+    TRIGGER["Manual trigger<br/>(run once)"]
+    IMAP["Start 7 IMAP<br/>streams"]
+    EXTRACT["Extract all<br/>historical emails<br/>→ DuckDB"]
+    EMBED["Embed all<br/>sentence-transformer<br/>~500 emails/sec<br/>~100 sec for 50K"]
+    ARROW["DuckDB →<br/>Arrow table<br/>(zero-copy)"]
+    BUILD["Arrow batches<br/>→ Neo4j UNWIND<br/>nodes + edges<br/>~30 sec for 50K"]
+    DETECT["Louvain<br/>community<br/>detection"]
+    LABEL["LLM labels<br/>each community<br/>(~20 calls)"]
+    TRAIN["Train sklearn<br/>fallback<br/>(silhouette<br/>optimal k)"]
+    DONE["Graph ready<br/>daily classification<br/>begins"]
 
-    TRIGGER --> IMAP --> EXTRACT --> EMBED --> BUILD --> DETECT --> LABEL --> TRAIN --> DONE
+    TRIGGER --> IMAP --> EXTRACT --> EMBED --> ARROW --> BUILD --> DETECT --> LABEL --> TRAIN --> DONE
+
+    style TRIGGER fill:#374151,color:#fff
+    style EXTRACT fill:#336791,color:#fff
+    style EMBED fill:#7c3aed,color:#fff
+    style ARROW fill:#dc2626,color:#fff
+    style BUILD fill:#018bff,color:#fff
+    style DETECT fill:#0891b2,color:#fff
+    style LABEL fill:#059669,color:#fff
+    style TRAIN fill:#ca8a04,color:#fff
+```
+
+### Daily Refresh Cycle (6am, automated)
+
+Communities evolve as new emails arrive. The daily refresh re-detects communities, re-labels any that have drifted, and computes fresh priority scores.
+
+```mermaid
+graph LR
+    CRON["Cron 6am"]
+    REDETECT["Re-run Louvain<br/>(communities may<br/>have merged/split)"]
+    DRIFT["Check drift:<br/>>20% new emails?<br/>Label stale >7d?"]
+    RELABEL["Re-sample +<br/>LLM re-label<br/>(only drifted)"]
+    PRIORITY["Compute priority<br/>scores via Cypher<br/>(5 structural signals)"]
+    BRIEF["7am: LLM narrates<br/>top communities<br/>→ WhatsApp briefing"]
+
+    CRON --> REDETECT --> DRIFT
+    DRIFT -->|"drifted"| RELABEL --> PRIORITY
+    DRIFT -->|"stable"| PRIORITY
+    PRIORITY --> BRIEF
+
+    style RELABEL fill:#059669,color:#fff
+    style PRIORITY fill:#d97706,color:#fff
+    style BRIEF fill:#7c3aed,color:#fff
 ```
 
 ### Why community detection over KMeans?
