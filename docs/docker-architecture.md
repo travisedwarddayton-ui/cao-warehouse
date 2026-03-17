@@ -1,28 +1,30 @@
-# Cao Holdings — Docker Architecture
+# Cao Holdings — Architecture Documentation
 
-## Container Topology
+## System Overview
+
+Four Docker services collaborate to ingest data from 7+ business systems, classify and connect information across 5 lines of business, and surface the next best action for Carlos and his team.
 
 ```mermaid
 graph TB
     subgraph DOCKER["Docker Network: cao-warehouse"]
         subgraph ENGINE["engine :8100"]
             API["FastAPI v2.0.0"]
-            DUCK[("DuckDB<br/>warehouse.duckdb<br/>─────────────<br/>5 LOB schemas<br/>FK constraints<br/>Column annotations<br/>Vector embeddings")]
-            ST["sentence-transformers<br/>all-MiniLM-L6-v2<br/>(384-dim embeddings)"]
-            SKL["scikit-learn<br/>Email classifier<br/>(trained from clusters)"]
+            DUCK[("DuckDB<br/>warehouse.duckdb<br/>─────────────<br/>5 LOB schemas<br/>FK constraints<br/>Column annotations<br/>Vector embeddings (384-dim)")]
+            ST["sentence-transformers<br/>all-MiniLM-L6-v2<br/>Email + text embedding"]
+            SKL["scikit-learn<br/>Fallback classifier<br/>(KMeans + silhouette)"]
         end
 
         subgraph N8N["n8n :5678"]
-            FLOWS["Operational Flows<br/>─────────────<br/>email-ingest<br/>email-briefing<br/>bakery-reconcile<br/>sportsbook-deposit<br/>property-rent-check<br/>fitness-churn<br/>neo4j-refresh<br/>dashboard-refresh"]
+            FLOWS["Operational Flows<br/>─────────────<br/>email-ingest (5 min)<br/>email-briefing (7am)<br/>email-bootstrap (manual)<br/>neo4j-refresh (6am)<br/>dashboard-refresh (6:15am)<br/>+ 11 LOB flows (blocked)"]
         end
 
         subgraph NEO4J["neo4j :7474"]
-            GRAPH[("Entity Graph<br/>─────────────<br/>Stores, Tenants<br/>Players, Members<br/>Emails, Alerts<br/>Cross-LOB edges")]
+            GRAPH[("Email + Entity Graph<br/>─────────────<br/>(:Email) nodes<br/>SIMILAR_TO edges<br/>SENT_BY → (:Contact)<br/>ABOUT → (:Store),(:Tenant)...<br/>IN_COMMUNITY → (:Community)<br/>Cross-LOB entity links")]
         end
 
         subgraph OLLAMA["ollama :11434"]
-            SM["smollm2:1.7b<br/>Classification<br/>(edge cases)"]
-            LL["llama3.1:8b<br/>Briefing narration<br/>(daily summary)"]
+            SM["smollm2:1.7b<br/>Community labeling<br/>Classification edge cases"]
+            LL["llama3.1:8b<br/>Briefing narration<br/>Daily summary generation"]
         end
     end
 
@@ -57,45 +59,231 @@ graph TB
     style OLLAMA fill:#7c3aed,color:#fff
 ```
 
-## Data Flow
+## Design Principles
+
+### Each tool does one job — no duplication
+
+| Tool | Responsibility | What it does NOT do |
+|------|---------------|---------------------|
+| **n8n** | Process orchestration — what runs when, in what order, with what error handling | Does not store data, does not compute, does not reason |
+| **DuckDB** | Source of truth — structured data, schema metadata, vector embeddings, analytical queries | Does not orchestrate, does not traverse relationships |
+| **Neo4j** | Live entity graph — cross-LOB relationships between specific business objects | Does not store raw data, does not replicate schema metadata, does not orchestrate |
+| **Ollama** | LLM inference — classification edge cases, community labeling, briefing narration | Does not store state, does not make decisions (graph decides, LLM narrates) |
+
+### Why Neo4j for emails (not just entities)?
+
+Each email is a node in Neo4j because emails are **relationship-rich objects**, not just rows in a table. An email has a sender, a recipient account, content similarity to other emails, entity references (Store #5, Tenant T008), and belongs to a thread. KMeans sees only content vectors. Neo4j sees all of these relationships simultaneously, enabling:
+
+- **Community detection** instead of flat clustering — no k to choose, communities emerge from graph topology
+- **Dynamic classification** — new emails join communities via neighbor edges, no retraining
+- **Cross-LOB intelligence** — "3 emails from the same landlord in 48 hours about Store #5" is a graph pattern, not a vector query
+- **Escalation detection** — path queries surface patterns that flat classification misses
+
+## Email Classification Architecture
+
+This is the most complex subsystem. Three classification tiers with automatic fallback:
+
+```mermaid
+graph TB
+    subgraph INGEST["1. Ingest (n8n: email-ingest, every 5 min)"]
+        IMAP["IMAP IDLE push<br/>7 accounts"]
+        PARSE["Parse email<br/>subject, body, sender,<br/>attachments, message-id"]
+        DUCKDB_INSERT["DuckDB: INSERT INTO<br/>email.emails"]
+    end
+
+    subgraph EMBED["2. Embed (engine: sentence-transformer)"]
+        ST_EMBED["all-MiniLM-L6-v2<br/>subject + body_preview<br/>→ 384-dim vector"]
+        DUCKDB_VEC["DuckDB: INSERT INTO<br/>email.embeddings<br/>(HNSW indexed)"]
+    end
+
+    subgraph GRAPH_BUILD["3. Graph Build (engine → Neo4j)"]
+        NEIGHBORS["DuckDB vector search:<br/>find top-5 similar emails<br/>(cosine distance < 0.5)"]
+        NEO_NODE["Create (:Email) node"]
+        NEO_SIMILAR["SIMILAR_TO edges<br/>→ 5 nearest neighbors"]
+        NEO_SENT["SENT_BY edge<br/>→ (:Contact) node"]
+        NEO_RECV["RECEIVED_BY edge<br/>→ (:Account) node"]
+        NEO_ABOUT["ABOUT edges<br/>→ (:Store), (:Tenant),<br/>(:Player), (:Member)"]
+    end
+
+    subgraph CLASSIFY["4. Classify (3-tier fallback)"]
+        TIER1["Tier 1: Graph community<br/>Neighbor majority vote<br/>(instant, no LLM)"]
+        TIER2["Tier 2: sklearn classifier<br/>Embedding → LogisticRegression<br/>(<1ms, no LLM)"]
+        TIER3["Tier 3: Keyword triage<br/>Pattern matching on<br/>subject + body"]
+    end
+
+    subgraph ALERT["5. Alert (n8n delivers)"]
+        CHECK{"urgency >= 8?"}
+        WA_ALERT["WhatsApp → Carlos"]
+        QUEUE["Queue for morning briefing"]
+    end
+
+    IMAP --> PARSE --> DUCKDB_INSERT --> ST_EMBED --> DUCKDB_VEC
+    DUCKDB_VEC --> NEIGHBORS --> NEO_NODE
+    NEO_NODE --> NEO_SIMILAR & NEO_SENT & NEO_RECV & NEO_ABOUT
+    NEO_SIMILAR --> TIER1
+    TIER1 -->|"no community"| TIER2
+    TIER2 -->|"no classifier"| TIER3
+    TIER1 & TIER2 & TIER3 --> CHECK
+    CHECK -->|"yes"| WA_ALERT
+    CHECK -->|"no"| QUEUE
+
+    style TIER1 fill:#16a34a,color:#fff
+    style TIER2 fill:#ca8a04,color:#fff
+    style TIER3 fill:#dc2626,color:#fff
+```
+
+### Bootstrap Pipeline (one-time, 50K+ email backlog)
+
+The bootstrap flow runs once when Carlos's email accounts are first connected. It processes the entire historical backlog and builds the initial graph.
+
+```mermaid
+graph LR
+    TRIGGER["Manual trigger"]
+    IMAP["Start IMAP streams<br/>(7 accounts)"]
+    EXTRACT["Extract all emails<br/>→ DuckDB"]
+    EMBED["Embed all emails<br/>sentence-transformer<br/>(~500 emails/sec)"]
+    BUILD["Build Neo4j graph<br/>Each email → node<br/>+ 5 SIMILAR_TO edges<br/>+ SENT_BY, ABOUT edges"]
+    DETECT["Louvain community<br/>detection<br/>(finds natural groupings)"]
+    LABEL["LLM labels each<br/>community once<br/>(smollm2, ~20 calls)"]
+    TRAIN["Train sklearn<br/>fallback classifier<br/>(auto-selects optimal k<br/>via silhouette score)"]
+    DONE["Bootstrap complete<br/>Graph ready for<br/>daily classification"]
+
+    TRIGGER --> IMAP --> EXTRACT --> EMBED --> BUILD --> DETECT --> LABEL --> TRAIN --> DONE
+```
+
+### Why community detection over KMeans?
+
+| Problem | KMeans | Neo4j Communities |
+|---------|--------|-------------------|
+| Choosing k | Must guess or use silhouette/elbow (approximate) | Not needed — communities emerge from graph structure |
+| New email arrives | Must retrain or predict from stale model | Add node + edges → instantly joins nearest community |
+| Multi-dimensional similarity | Content vectors only | Content + sender + recipient + entities + threads |
+| "3 emails from same landlord in 48h" | Can't detect | `MATCH (c:Contact)-[:SENT]->(e:Email) WHERE ...` |
+| Escalation patterns | Not representable | Path query across time-ordered email chains |
+| Cross-LOB connections | Flat label | `(:Email)-[:ABOUT]->(:Store)` links to bakery entity graph |
+
+### Entity Extraction
+
+When an email is added to the graph, the engine scans subject and body for entity references and creates `ABOUT` edges:
+
+| Pattern | Entity Type | Example Match | Edge Created |
+|---------|------------|---------------|--------------|
+| `store_05`, `Store #5` | `:Store` | "POS mismatch at Store #5" | `(:Email)-[:ABOUT]->(:Store {store_id: "store_05"})` |
+| `PROP-003` | `:Property` | "Lease renewal for PROP-003" | `(:Email)-[:ABOUT]->(:Property {property_id: "PROP-003"})` |
+| `T008` | `:Tenant` | "T008 payment overdue" | `(:Email)-[:ABOUT]->(:Tenant {tenant_id: "T008"})` |
+| `P003` | `:Player` | "P003 deposit flagged" | `(:Email)-[:ABOUT]->(:Player {player_id: "P003"})` |
+| `M015` | `:Member` | "M015 hasn't checked in" | `(:Email)-[:ABOUT]->(:Member {member_id: "M015"})` |
+
+These ABOUT edges are what connect the email graph to the operational entity graph, enabling queries like: "Show me everything happening with Store #5 — POS anomalies, lease status, AND related emails."
+
+## Operational Data Flow
 
 ```mermaid
 graph LR
     subgraph INGEST["n8n Ingests"]
-        I1["IMAP trigger"]
-        I2["Cron: daily extracts"]
-        I3["IMAP: ATH Movil"]
+        I1["IMAP trigger<br/>(email, every 5 min)"]
+        I2["Cron: daily extracts<br/>(bakery, property,<br/>fitness, sportsbook)"]
+        I3["IMAP: ATH Movil<br/>(deposit emails)"]
+    end
+
+    subgraph STORE["DuckDB Stores"]
+        S1["email.emails +<br/>email.embeddings"]
+        S2["bakery.pos_daily +<br/>bakery.r365_imports"]
+        S3["sportsbook.deposits +<br/>sportsbook.players"]
+        S4["property.rent_payments"]
+        S5["fitness.attendance"]
     end
 
     subgraph PROCESS["Engine Processes"]
-        P1["Parse + Store<br/>(DuckDB)"]
-        P2["Embed<br/>(sentence-transformer)"]
-        P3["Classify<br/>(sklearn / LLM fallback)"]
-        P4["Reconcile / Validate<br/>(DuckDB SQL)"]
+        P1["Email: embed →<br/>graph build →<br/>community classify"]
+        P2["Bakery: POS vs R365<br/>reconciliation"]
+        P3["Sportsbook: phone<br/>validation → auto-credit"]
+        P4["Property: rent check<br/>→ escalation alerts"]
+        P5["Fitness: attendance<br/>→ churn risk scoring"]
     end
 
-    subgraph INTELLIGENCE["Intelligence Layer"]
-        N["Neo4j<br/>Entity refresh"]
-        L["LLM<br/>Briefing narration"]
+    subgraph INTELLIGENCE["Neo4j Intelligence"]
+        N1["Email communities<br/>(Louvain detection)"]
+        N2["Entity nodes<br/>(stores, tenants, players)"]
+        N3["Cross-LOB edges<br/>(email ABOUT store,<br/>tenant lease + email)"]
+        N4["Next best action<br/>(Cypher traversal)"]
     end
 
     subgraph OUTPUT["n8n Delivers"]
-        O1["WhatsApp alert"]
-        O2["Email to Amy"]
-        O3["Dashboard update"]
-        O4["Morning briefing"]
+        O1["WhatsApp → Carlos<br/>(urgent alerts)"]
+        O2["Email → Amy<br/>(flagged reconciliations)"]
+        O3["Dashboard<br/>(operational view)"]
+        O4["Morning briefing<br/>(LLM narrated)"]
     end
 
-    I1 --> P1 --> P2 --> P3
-    I2 --> P4
-    I3 --> P1
-    P3 --> N --> L
-    P4 --> N
-    L --> O4
-    P3 -->|"urgency >= 8"| O1
-    P4 -->|"flagged"| O2
-    N --> O3
+    I1 --> S1 --> P1 --> N1
+    I2 --> S2 & S4 & S5
+    I3 --> S3
+    S2 --> P2
+    S3 --> P3
+    S4 --> P4
+    S5 --> P5
+    P2 & P3 & P4 & P5 --> N2
+    N1 & N2 --> N3 --> N4
+    N4 --> O3 & O4
+    P1 -->|"urgency >= 8"| O1
+    P2 -->|"flagged"| O2
+    P4 -->|"days_late >= 7"| O2
 ```
+
+## DuckDB ↔ Neo4j Relationship
+
+DuckDB and Neo4j serve complementary roles. Data flows from DuckDB (structured truth) into Neo4j (relationship intelligence). They are NOT duplicates.
+
+```mermaid
+graph TB
+    subgraph DUCKDB["DuckDB (Source of Truth)"]
+        D1["Structured tables<br/>with PK/FK constraints"]
+        D2["Column annotations<br/>(COMMENT ON COLUMN)"]
+        D3["Vector embeddings<br/>(HNSW indexed)"]
+        D4["information_schema<br/>(relationship metadata)"]
+    end
+
+    subgraph NEO4J_GRAPH["Neo4j (Intelligence Layer)"]
+        N1["(:Email) nodes<br/>+ SIMILAR_TO edges"]
+        N2["(:Community) nodes<br/>(Louvain detected)"]
+        N3["(:Store),(:Tenant),(:Player)<br/>entity nodes"]
+        N4["ABOUT, SENT_BY, RECEIVED_BY<br/>relationship edges"]
+        N5["Cross-LOB traversals<br/>(what DuckDB JOINs can't do)"]
+    end
+
+    subgraph AGENT["Graph Agent (engine)"]
+        A1["Reads DuckDB data"]
+        A2["Reads DuckDB information_schema"]
+        A3["Builds Neo4j nodes + edges"]
+        A4["Runs community detection"]
+    end
+
+    D1 --> A1
+    D4 --> A2
+    D3 -->|"vector search<br/>for SIMILAR_TO"| A3
+    A1 --> A3
+    A2 --> A3
+    A3 --> N1 & N3 & N4
+    A4 --> N2
+    N1 --> N5
+    N3 --> N5
+    N4 --> N5
+
+    style DUCKDB fill:#336791,color:#fff
+    style NEO4J_GRAPH fill:#018bff,color:#fff
+```
+
+### What DuckDB answers (SQL):
+- "Show me all flagged reconciliations for today" → `SELECT * FROM bakery.pos_r365_reconciliation WHERE status = 'flagged'`
+- "How many emails came in this week by business line?" → `SELECT business_line, COUNT(*) ... GROUP BY ...`
+- "Find emails semantically similar to 'lease dispute'" → Vector similarity search with HNSW
+
+### What Neo4j answers (Cypher):
+- "What's happening with Store #5 across ALL business lines?" → Traverse from (:Store) to emails, leases, reconciliations
+- "Is this landlord escalating?" → `MATCH (c:Contact)-[:SENT]->(e:Email) WHERE ... WITH COUNT(e) ...`
+- "What community does this new email belong to?" → Neighbor vote via SIMILAR_TO edges
+- "What's the next best action for Carlos right now?" → Rank all flagged entities by urgency + recency + relationship density
 
 ## Volume Mounts
 
@@ -108,8 +296,8 @@ graph TB
         V4[("property_data<br/>properties/ tenants/<br/>rent_payments/ alerts/")]
         V5[("fitness_data<br/>members/ attendance/<br/>churn_risk/ first_timers/")]
         V6[("email_data<br/>emails/ attachments/<br/>classified/ briefings/")]
-        V7[("neo4j_data<br/>graph database")]
-        V8[("ollama_models<br/>smollm2:1.7b<br/>llama3.1:8b")]
+        V7[("neo4j_data<br/>email graph +<br/>entity graph +<br/>community data")]
+        V8[("ollama_models<br/>smollm2:1.7b (1.8GB)<br/>llama3.1:8b (4.9GB)")]
         V9[("n8n_data<br/>workflows<br/>credentials<br/>execution history")]
     end
 
@@ -120,12 +308,7 @@ graph TB
         N8["n8n"]
     end
 
-    V1 --> E
-    V2 --> E
-    V3 --> E
-    V4 --> E
-    V5 --> E
-    V6 --> E
+    V1 & V2 & V3 & V4 & V5 & V6 --> E
     V7 --> N
     V8 --> O
     V9 --> N8
@@ -133,39 +316,22 @@ graph TB
 
 ## Port Map
 
-```mermaid
-graph LR
-    subgraph HOST["Host Machine"]
-        H1[":8100"]
-        H2[":5678"]
-        H3[":7474"]
-        H4[":7687"]
-        H5[":11434"]
-    end
-
-    subgraph CONTAINERS["Containers"]
-        C1["engine<br/>FastAPI + DuckDB"]
-        C2["n8n<br/>Workflow UI"]
-        C3["neo4j<br/>Browser UI"]
-        C4["neo4j<br/>Bolt protocol"]
-        C5["ollama<br/>LLM API"]
-    end
-
-    H1 --> C1
-    H2 --> C2
-    H3 --> C3
-    H4 --> C4
-    H5 --> C5
-```
+| Port | Service | Access |
+|------|---------|--------|
+| **:8100** | engine (FastAPI + DuckDB) | API calls from n8n and external |
+| **:5678** | n8n (Workflow UI) | Browser: workflow editor, execution logs |
+| **:7474** | neo4j (Browser UI) | Browser: graph visualization, Cypher queries |
+| **:7687** | neo4j (Bolt protocol) | Engine ↔ Neo4j communication |
+| **:11434** | ollama (LLM API) | Engine → LLM inference calls |
 
 ## Service Dependencies
 
 ```mermaid
 graph TD
-    NEO4J["neo4j<br/>(starts first)"]
+    NEO4J["neo4j<br/>(starts first, healthcheck)"]
     OLLAMA["ollama<br/>(starts first)"]
-    ENGINE["engine<br/>(waits for neo4j healthy)"]
-    N8N["n8n<br/>(waits for engine healthy)"]
+    ENGINE["engine<br/>(waits for neo4j healthy,<br/>inits DuckDB schema on startup)"]
+    N8N["n8n<br/>(waits for engine healthy,<br/>runs all operational flows)"]
 
     NEO4J -->|"healthy"| ENGINE
     OLLAMA -->|"started"| ENGINE

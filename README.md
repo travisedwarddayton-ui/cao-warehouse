@@ -32,7 +32,7 @@ See [docs/docker-architecture.md](docs/docker-architecture.md) for full Mermaid 
 | **Sportsbook** | ATH Movil deposit automation (24/7), player verification | Sportsbook platform, ATH Movil email |
 | **Property** | Rent collection monitoring, lease renewals, tenant tracking | Buildium |
 | **Fitness** | Member churn analysis, conversion tracking | Gym management software |
-| **Email** | 7-account consolidation, AI triage, semantic search, daily briefing | IMAP, WhatsApp |
+| **Email** | 7-account consolidation, Neo4j graph classification, semantic search, daily briefing | IMAP, WhatsApp, Neo4j |
 
 ## Stack
 
@@ -40,7 +40,7 @@ See [docs/docker-architecture.md](docs/docker-architecture.md) for full Mermaid 
 |---------|------|------|
 | **engine** | FastAPI — business logic, DuckDB queries, embeddings, classification | 8100 |
 | **n8n** | Workflow orchestration — all operational processes are n8n flows | 5678 |
-| **neo4j** | Live entity graph — cross-LOB relationships, "next best action" | 7474 |
+| **neo4j** | Email graph (community detection) + entity graph (cross-LOB relationships, "next best action") | 7474 |
 | **ollama** | Local LLM — email classification (smollm2) + briefing narration (llama3.1) | 11434 |
 
 ## Data Architecture
@@ -56,8 +56,9 @@ DuckDB (source of truth)
     │
     ▼  agent indexes
 Neo4j (intelligence layer)
-    └── Live entity graph: stores, tenants, players, members, emails
-        Cross-LOB edges: "this email is about Store #5's lease"
+    ├── Email graph: (:Email) nodes + SIMILAR_TO edges + community detection
+    ├── Entity graph: (:Store), (:Tenant), (:Player), (:Member) nodes
+    └── Cross-LOB edges: (:Email)-[:ABOUT]->(:Store) links emails to entities
     │
     ▼  Cypher traversal
 LLM narrates → Dashboard / WhatsApp / Email alerts
@@ -65,10 +66,10 @@ LLM narrates → Dashboard / WhatsApp / Email alerts
 
 ### Why this stack?
 
-- **n8n** = process DAG. Visual orchestration, error handling, execution history. Don't duplicate in Neo4j.
-- **DuckDB** = schema metadata + analytical queries + vector search. One database for structured and semantic data.
-- **Neo4j** = live entity relationships. The only thing DuckDB and n8n can't do: cross-LOB entity traversal in real time.
-- **Ollama** = local LLM. Free, private, runs in Docker. Small model classifies, large model narrates.
+- **n8n** = process DAG. Visual orchestration, error handling, execution history. Every operational process is a flow — no standalone scripts, no cron jobs.
+- **DuckDB** = source of truth + vector search. Structured data with FK constraints, column annotations, and HNSW-indexed embeddings. One database for structured and semantic data. The Neo4j agent reads `information_schema` to discover table relationships automatically.
+- **Neo4j** = intelligence layer. Two roles: (1) email graph with community detection for classification, and (2) live cross-LOB entity graph for "next best action" reasoning. Emails connect to business entities via ABOUT edges, enabling queries that span email content and operational data simultaneously.
+- **Ollama** = local LLM. Free, private, runs in Docker. smollm2:1.7b labels email communities and handles classification edge cases. llama3.1:8b narrates the daily briefing for Carlos.
 
 ## Quick Start
 
@@ -98,10 +99,17 @@ curl http://localhost:8100/health
 | GET | `/email/stream/status` | Check stream status |
 | POST | `/email/extract` | Extract emails for a date |
 | POST | `/email/classify` | Classify emails by urgency (keyword-based) |
+| POST | `/email/classify-smart` | Smart classify: graph community → sklearn → keyword fallback |
 | POST | `/email/embed` | Embed all unembedded emails (sentence-transformer) |
 | POST | `/email/search` | Semantic search across all emails |
-| POST | `/email/train-classifier` | Cluster embeddings, return samples for LLM labeling |
-| POST | `/email/save-classifier` | Save trained classifier after LLM labels clusters |
+| POST | `/email/train-classifier` | KMeans cluster with auto-optimal k (silhouette), return samples |
+| POST | `/email/save-classifier` | Save trained sklearn fallback classifier |
+| POST | `/email/label-clusters` | Send cluster samples to LLM for auto-labeling |
+| POST | `/email/graph/build` | One-time: build full email graph in Neo4j from DuckDB |
+| POST | `/email/graph/detect-communities` | Run Louvain community detection on email graph |
+| POST | `/email/graph/label-communities` | Detect communities + LLM label + apply to email nodes |
+| POST | `/email/graph/classify/{email_id}` | Classify single email by graph neighborhood |
+| GET | `/email/graph/stats` | Email graph statistics (nodes, edges, communities) |
 | GET | `/email/briefing/{date}` | Get daily top-10 briefing |
 
 ### Bakery
@@ -193,7 +201,8 @@ All operational processes run as n8n flows. The engine handles compute; n8n hand
 
 | Flow | Trigger | What it does |
 |------|---------|-------------|
-| `email-ingest` | IMAP IDLE (push) | Extract → embed → classify → WhatsApp if urgent |
+| `email-bootstrap-classifier` | Manual (one-time) | Extract 50K+ → embed → build Neo4j graph → community detection → LLM label → train sklearn fallback |
+| `email-ingest` | Every 5 min | Extract → embed → Neo4j graph add → smart classify (community → sklearn → keyword) → WhatsApp if urgent |
 | `email-briefing` | Cron 7am | Neo4j refresh → LLM briefing → WhatsApp to Carlos |
 | `bakery-pos-extract` | Cron daily | Pull POS data → DuckDB |
 | `bakery-r365-extract` | Cron daily | Pull R365 imports → DuckDB |
@@ -211,18 +220,31 @@ All operational processes run as n8n flows. The engine handles compute; n8n hand
 
 ## Email Classification Pipeline
 
-### Bulk (initial 50K+ backlog)
+Email classification uses a **Neo4j graph approach** instead of flat KMeans clustering. Each email becomes a node with relationship edges, and communities emerge from graph topology via Louvain detection — no k to choose, no retraining when new emails arrive.
+
+### Why graph-based classification?
+
+- **No k selection problem** — communities emerge from the graph structure, not forced into a fixed number of clusters
+- **Dynamic** — new emails join existing communities via neighbor edges, instantly classified without retraining
+- **Multi-dimensional** — considers content similarity AND sender, recipient, entity references, threads simultaneously
+- **Cross-LOB awareness** — email about "Store #5 lease" automatically connects to bakery entity graph via ABOUT edges
+- **Pattern detection** — "3 emails from same landlord in 48 hours" is a graph traversal query, impossible with flat clustering
+
+### Bootstrap (one-time, 50K+ backlog)
 1. IMAP extract → DuckDB `email.emails`
 2. sentence-transformer embeds subject+body → DuckDB `email.embeddings` (384-dim, ~500 emails/sec)
-3. KMeans clusters → LLM labels 20 clusters (20 LLM calls, not 50K)
-4. Train sklearn classifier on labeled data
-5. All 50K emails classified in minutes
+3. Build Neo4j graph: each email → node + 5 SIMILAR_TO edges + SENT_BY + RECEIVED_BY + ABOUT (entity links)
+4. Louvain community detection → natural groupings emerge
+5. LLM labels each community once (smollm2, ~20 calls)
+6. Train sklearn fallback classifier (auto-selects optimal k via silhouette score)
 
 ### Ongoing (55-80 emails/day)
 1. IMAP IDLE push → parse → DuckDB insert → embed
-2. Trained classifier predicts label (<1ms)
-3. Low confidence → LLM fallback (smollm2)
-4. Urgency >= 8 → immediate WhatsApp alert
+2. DuckDB vector search finds 5 nearest neighbors → Neo4j: add node + SIMILAR_TO edges + entity ABOUT edges
+3. **Tier 1**: classify by graph community (neighbor majority vote, instant)
+4. **Tier 2**: sklearn fallback if no community match (<1ms)
+5. **Tier 3**: keyword triage fallback
+6. Urgency >= 8 → immediate WhatsApp alert
 
 ## Project Structure
 
@@ -257,9 +279,10 @@ cao-warehouse/
 │   │   └── analysis/           # churn.py
 │   └── email_cc/
 │       ├── router.py
-│       ├── embeddings.py       # Sentence-transformer + vector search + classifier
+│       ├── embeddings.py       # Sentence-transformer + vector search + sklearn classifier
+│       ├── graph.py            # Neo4j email graph: nodes, edges, community detection, entity extraction
 │       ├── extractors/         # email_ingest.py, attachments.py, imap_stream.py
-│       └── classification/     # triage.py
+│       └── classification/     # triage.py (keyword fallback)
 ├── flows/                      # n8n workflow definitions
 └── data/                       # Parquet files per LOB (gitignored)
     ├── db/                     # warehouse.duckdb (gitignored)
