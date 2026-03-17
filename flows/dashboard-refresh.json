@@ -1,0 +1,63 @@
+{
+  "name": "dashboard-refresh",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{"field": "cronExpression", "expression": "15 6 * * *"}]
+        }
+      },
+      "name": "Daily 6:15am (after neo4j refresh)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/dashboard/next-best-actions",
+        "options": {"timeout": 120000}
+      },
+      "name": "Generate Next Best Actions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [300, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/dashboard/alerts-summary",
+        "options": {"timeout": 60000}
+      },
+      "name": "Compile Alert Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [600, 300]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "dash-log",
+              "name": "dashboard_status",
+              "value": "=Dashboard refreshed. Actions: {{ $json.action_count || 0 }}, Alerts: {{ $json.alert_count || 0 }}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "name": "Log Dashboard Status",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [900, 300]
+    }
+  ],
+  "connections": {
+    "Daily 6:15am (after neo4j refresh)": {"main": [[{"node": "Generate Next Best Actions", "type": "main", "index": 0}]]},
+    "Generate Next Best Actions": {"main": [[{"node": "Compile Alert Summary", "type": "main", "index": 0}]]},
+    "Compile Alert Summary": {"main": [[{"node": "Log Dashboard Status", "type": "main", "index": 0}]]}
+  },
+  "settings": {"executionOrder": "v1"},
+  "active": false
+}

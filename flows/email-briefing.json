@@ -1,0 +1,90 @@
+{
+  "name": "email-briefing",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{"field": "cronExpression", "expression": "0 7 * * *"}]
+        }
+      },
+      "name": "Daily 7am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/classify",
+        "options": {"timeout": 120000}
+      },
+      "name": "Classify Today",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=http://engine:8100/email/briefing/{{ $now.format('yyyy-MM-dd') }}",
+        "options": {"timeout": 30000}
+      },
+      "name": "Get Briefing",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [500, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/neo4j/refresh",
+        "options": {"timeout": 120000}
+      },
+      "name": "Refresh Neo4j Entities",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [750, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/briefing/narrate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Get Briefing').item.json) }}",
+        "options": {"timeout": 120000}
+      },
+      "name": "LLM Narrate Briefing",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1000, 300]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "briefing-out",
+              "name": "briefing_text",
+              "value": "={{ $json.narration || $json.briefing || 'Briefing generation failed' }}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "name": "Format for WhatsApp",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [1250, 300]
+    }
+  ],
+  "connections": {
+    "Daily 7am": {"main": [[{"node": "Classify Today", "type": "main", "index": 0}]]},
+    "Classify Today": {"main": [[{"node": "Get Briefing", "type": "main", "index": 0}]]},
+    "Get Briefing": {"main": [[{"node": "Refresh Neo4j Entities", "type": "main", "index": 0}]]},
+    "Refresh Neo4j Entities": {"main": [[{"node": "LLM Narrate Briefing", "type": "main", "index": 0}]]},
+    "LLM Narrate Briefing": {"main": [[{"node": "Format for WhatsApp", "type": "main", "index": 0}]]}
+  },
+  "settings": {"executionOrder": "v1"},
+  "active": false
+}

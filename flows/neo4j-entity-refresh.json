@@ -1,0 +1,75 @@
+{
+  "name": "neo4j-entity-refresh",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{"field": "cronExpression", "expression": "0 6 * * *"}]
+        }
+      },
+      "name": "Daily 6am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/neo4j/refresh",
+        "options": {"timeout": 300000}
+      },
+      "name": "Refresh All Entities",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/neo4j/cross-lob-edges",
+        "options": {"timeout": 120000}
+      },
+      "name": "Wire Cross-LOB Edges",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [500, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://engine:8100/neo4j/stats",
+        "options": {"timeout": 10000}
+      },
+      "name": "Get Graph Stats",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [750, 300]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "stats-log",
+              "name": "refresh_summary",
+              "value": "=Neo4j refresh complete. Nodes: {{ $json.node_count || 0 }}, Edges: {{ $json.edge_count || 0 }}, Cross-LOB: {{ $json.cross_lob_count || 0 }}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "name": "Log Stats",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [1000, 300]
+    }
+  ],
+  "connections": {
+    "Daily 6am": {"main": [[{"node": "Refresh All Entities", "type": "main", "index": 0}]]},
+    "Refresh All Entities": {"main": [[{"node": "Wire Cross-LOB Edges", "type": "main", "index": 0}]]},
+    "Wire Cross-LOB Edges": {"main": [[{"node": "Get Graph Stats", "type": "main", "index": 0}]]},
+    "Get Graph Stats": {"main": [[{"node": "Log Stats", "type": "main", "index": 0}]]}
+  },
+  "settings": {"executionOrder": "v1"},
+  "active": false
+}
