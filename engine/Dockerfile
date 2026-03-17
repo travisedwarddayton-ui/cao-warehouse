@@ -9,7 +9,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-RUN mkdir -p /app/data/bakery /app/data/sportsbook /app/data/property /app/data/fitness /app/data/email
+# Copy schema.sql into container
+COPY schema.sql /app/schema.sql
+
+RUN mkdir -p /app/data/bakery /app/data/sportsbook /app/data/property /app/data/fitness /app/data/email /app/data/db
 
 EXPOSE 8100
 
