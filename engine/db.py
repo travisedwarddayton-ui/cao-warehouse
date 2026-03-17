@@ -73,33 +73,8 @@ def init_schema():
 
 
 def init_vector_table():
-    """Create the email embeddings table with HNSW index for semantic search."""
-    con = get_connection()
-    try:
-        con.execute("LOAD vss;")
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS email.embeddings (
-                email_id VARCHAR PRIMARY KEY REFERENCES email.emails(email_id),
-                embedding FLOAT[384]
-            )
-        """)
-        con.execute("""
-            COMMENT ON TABLE email.embeddings IS
-            'Sentence-transformer embeddings for semantic email search. 384-dim vectors from all-MiniLM-L6-v2. HNSW indexed for cosine similarity.'
-        """)
-        # Create HNSW index if table has data
-        count = con.execute("SELECT COUNT(*) FROM email.embeddings").fetchone()[0]
-        if count > 0:
-            try:
-                con.execute("""
-                    CREATE INDEX IF NOT EXISTS email_vec_idx
-                    ON email.embeddings USING HNSW(embedding)
-                    WITH (metric = 'cosine')
-                """)
-                logger.info(f"HNSW index created on {count} embeddings")
-            except Exception:
-                pass  # index may already exist
-    except Exception as e:
-        logger.warning(f"Vector table init failed (vss may not be available): {e}")
-    finally:
-        con.close()
+    """Vectors now live in Neo4j (native vector index on Email.embedding).
+    DuckDB no longer stores embeddings. This function is kept for backward
+    compatibility but is a no-op.
+    """
+    logger.info("Vectors stored in Neo4j (native vector index). DuckDB vss not needed.")

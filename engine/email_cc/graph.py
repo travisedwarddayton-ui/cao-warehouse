@@ -1,20 +1,25 @@
-"""Email Graph — Neo4j community detection for email classification.
+"""Email Graph — Neo4j with native vector embeddings + community detection.
 
-Each email becomes a node in Neo4j with edges for:
-  - SIMILAR_TO: content similarity (from DuckDB vector search, top-5 neighbors)
+Each email is a Neo4j node with:
+  - embedding: 384-dim vector stored ON the node (native Vector type)
+  - SIMILAR_TO: edges from Neo4j vector index search (not DuckDB)
   - SENT_BY: sender contact
   - RECEIVED_BY: which email account received it
   - ABOUT: extracted entity references (stores, tenants, players, etc.)
   - REPLY_TO: thread chain (via In-Reply-To / References headers)
+  - IN_COMMUNITY: community membership (Louvain detected)
 
-Community detection (Louvain) replaces KMeans for clustering.
-Communities are dynamic — new emails join existing communities automatically.
+Vectors live in Neo4j so a single Cypher query can do:
+  semantic search + graph traversal + community lookup = one operation.
+
+DuckDB remains source of truth for structured fields (email.emails table).
+Neo4j owns the intelligence: vectors, relationships, communities.
 
 Pipeline:
-  1. bulk_build_graph() — one-time: create all nodes + edges from DuckDB
-  2. add_email_to_graph() — per-email: add single email, wire edges, update community
-  3. detect_communities() — run Louvain, label communities via LLM
-  4. classify_from_graph() — classify email by its community membership
+  1. DuckDB: INSERT structured fields (source of truth)
+  2. sentence-transformer: embed → 384-dim vector
+  3. Neo4j: CREATE (:Email {embedding: $vec}) + edges + community classify
+  4. RAG: single Cypher query for semantic + structural context
 """
 
 import os
@@ -55,8 +60,12 @@ def _get_driver():
     return GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
 
 
+VECTOR_DIM = 384  # all-MiniLM-L6-v2 output dimension
+VECTOR_SIMILARITY = "cosine"
+
+
 def init_constraints():
-    """Create Neo4j indexes and constraints for the email graph."""
+    """Create Neo4j indexes, constraints, and vector index for the email graph."""
     driver = _get_driver()
     with driver.session() as session:
         constraints = [
@@ -79,8 +88,24 @@ def init_constraints():
             except Exception as e:
                 logger.debug(f"Constraint skipped: {e}")
 
+        # Create vector index on Email.embedding for semantic search
+        try:
+            session.run(f"""
+                CREATE VECTOR INDEX email_embedding IF NOT EXISTS
+                FOR (e:Email) ON (e.embedding)
+                OPTIONS {{
+                    indexConfig: {{
+                        `vector.dimensions`: {VECTOR_DIM},
+                        `vector.similarity_function`: '{VECTOR_SIMILARITY}'
+                    }}
+                }}
+            """)
+            logger.info(f"Neo4j vector index created (dim={VECTOR_DIM}, metric={VECTOR_SIMILARITY})")
+        except Exception as e:
+            logger.debug(f"Vector index skipped (may already exist): {e}")
+
     driver.close()
-    logger.info("Neo4j constraints initialized")
+    logger.info("Neo4j constraints + vector index initialized")
 
 
 def extract_entities(text: str) -> list[dict]:
@@ -107,34 +132,53 @@ def extract_entities(text: str) -> list[dict]:
     return entities
 
 
-def add_email_to_graph(email_data: dict, similar_emails: list[dict]) -> dict:
-    """Add a single email to Neo4j with all relationships.
+def add_email_to_graph(email_data: dict, embedding: list[float] = None) -> dict:
+    """Add a single email to Neo4j with embedding on the node and all relationships.
+
+    The embedding is stored directly on the (:Email) node, enabling single-query
+    semantic search + graph traversal. SIMILAR_TO edges are created by querying
+    Neo4j's vector index (not DuckDB).
 
     Args:
         email_data: dict with email_id, account, sender, subject, body_preview, date, etc.
-        similar_emails: list of {email_id, distance} from DuckDB vector search (top-5 neighbors)
+        embedding: 384-dim float vector from sentence-transformer. If None, node created without vector.
 
     Returns:
-        dict with node_id, edges_created, entities_linked, community
+        dict with email_id, edges_created, entities_linked
     """
     driver = _get_driver()
     edges_created = 0
     entities_linked = 0
 
     with driver.session() as session:
-        # 1. Create Email node
-        session.run("""
-            MERGE (e:Email {email_id: $email_id})
-            SET e.account = $account,
-                e.sender = $sender,
-                e.subject = $subject,
-                e.body_preview = $body_preview,
-                e.date = datetime($date),
-                e.business_line = $business_line,
-                e.urgency_score = $urgency_score,
-                e.action_required = $action_required,
-                e.status = $status
-        """, **email_data)
+        # 1. Create Email node WITH embedding on the node
+        if embedding:
+            session.run("""
+                MERGE (e:Email {email_id: $email_id})
+                SET e.account = $account,
+                    e.sender = $sender,
+                    e.subject = $subject,
+                    e.body_preview = $body_preview,
+                    e.date = datetime($date),
+                    e.business_line = $business_line,
+                    e.urgency_score = $urgency_score,
+                    e.action_required = $action_required,
+                    e.status = $status,
+                    e.embedding = $embedding
+            """, embedding=embedding, **email_data)
+        else:
+            session.run("""
+                MERGE (e:Email {email_id: $email_id})
+                SET e.account = $account,
+                    e.sender = $sender,
+                    e.subject = $subject,
+                    e.body_preview = $body_preview,
+                    e.date = datetime($date),
+                    e.business_line = $business_line,
+                    e.urgency_score = $urgency_score,
+                    e.action_required = $action_required,
+                    e.status = $status
+            """, **email_data)
 
         # 2. RECEIVED_BY edge → Account node
         account = email_data.get("account", "")
@@ -160,19 +204,23 @@ def add_email_to_graph(email_data: dict, similar_emails: list[dict]) -> dict:
             """, sender=sender, email_id=email_data["email_id"])
             edges_created += 1
 
-        # 4. SIMILAR_TO edges → neighboring emails (from vector search)
-        for neighbor in similar_emails:
-            if neighbor.get("distance", 1.0) < 0.5:  # cosine distance threshold
+        # 4. SIMILAR_TO edges via Neo4j vector index (not DuckDB)
+        if embedding:
+            neighbors = session.run("""
+                CALL db.index.vector.queryNodes('email_embedding', 6, $embedding)
+                YIELD node, score
+                WHERE node.email_id <> $email_id AND score > 0.5
+                RETURN node.email_id AS neighbor_id, score
+                LIMIT 5
+            """, embedding=embedding, email_id=email_data["email_id"]).data()
+
+            for n in neighbors:
                 session.run("""
                     MATCH (e1:Email {email_id: $email_id})
                     MATCH (e2:Email {email_id: $neighbor_id})
                     MERGE (e1)-[r:SIMILAR_TO]->(e2)
                     SET r.score = $score
-                """,
-                    email_id=email_data["email_id"],
-                    neighbor_id=neighbor["email_id"],
-                    score=round(1.0 - neighbor["distance"], 4),
-                )
+                """, email_id=email_data["email_id"], neighbor_id=n["neighbor_id"], score=round(n["score"], 4))
                 edges_created += 1
 
         # 5. ABOUT edges → entity nodes (extracted from subject + body)
@@ -196,27 +244,77 @@ def add_email_to_graph(email_data: dict, similar_emails: list[dict]) -> dict:
     }
 
 
-def bulk_build_graph(db_connection) -> dict:
-    """Build the full email graph from DuckDB using Arrow batch loading.
+def semantic_search_graph(query_embedding: list[float], limit: int = 10, filters: dict = None) -> list[dict]:
+    """Semantic search via Neo4j vector index with graph context in a single query.
 
-    Uses DuckDB's native Arrow output for zero-copy transfer, then batch
-    UNWIND into Neo4j (1000 rows/batch) instead of row-by-row insertion.
-    ~100x faster than individual Cypher calls.
+    Returns emails ranked by similarity with their community, sender, and entity links.
+    This is the RAG context builder — one Cypher query gives the LLM everything it needs.
+    """
+    driver = _get_driver()
+
+    where_clauses = []
+    if filters:
+        if filters.get("business_line"):
+            where_clauses.append(f"node.business_line = '{filters['business_line']}'")
+        if filters.get("status"):
+            where_clauses.append(f"node.status = '{filters['status']}'")
+        if filters.get("action_required"):
+            where_clauses.append("node.action_required = true")
+
+    where_sql = "AND " + " AND ".join(where_clauses) if where_clauses else ""
+
+    with driver.session() as session:
+        results = session.run(f"""
+            CALL db.index.vector.queryNodes('email_embedding', $limit, $embedding)
+            YIELD node, score
+            WHERE score > 0.3 {where_sql}
+
+            OPTIONAL MATCH (node)-[:IN_COMMUNITY]->(c:Community)
+            OPTIONAL MATCH (node)-[:SENT_BY]->(sender:Contact)
+            OPTIONAL MATCH (node)-[:RECEIVED_BY]->(account:Account)
+            OPTIONAL MATCH (node)-[:ABOUT]->(entity)
+
+            RETURN node.email_id AS email_id,
+                   node.subject AS subject,
+                   node.sender AS sender_email,
+                   node.date AS date,
+                   node.business_line AS business_line,
+                   node.urgency_score AS urgency_score,
+                   node.action_required AS action_required,
+                   node.body_preview AS body_preview,
+                   score,
+                   c.name AS community_name,
+                   c.business_line AS community_lob,
+                   sender.email AS contact_email,
+                   account.email AS account_email,
+                   collect(DISTINCT labels(entity)[0] + ':' + coalesce(entity.store_id, entity.tenant_id, entity.player_id, entity.property_id, entity.member_id, '')) AS linked_entities
+            ORDER BY score DESC
+        """, embedding=query_embedding, limit=limit).data()
+
+    driver.close()
+    return results
+
+
+def bulk_build_graph(db_connection) -> dict:
+    """Build the full email graph from DuckDB with embeddings stored on Neo4j nodes.
 
     Pipeline:
-      1. DuckDB → Arrow table (zero-copy)
-      2. Arrow batches → Neo4j UNWIND (bulk create Email nodes)
-      3. Batch create RECEIVED_BY + SENT_BY edges
-      4. Batch extract entities + create ABOUT edges
-      5. DuckDB vector search → batch create SIMILAR_TO edges
+      1. DuckDB → Arrow table (zero-copy, structured fields)
+      2. sentence-transformer embeds each batch in-process
+      3. Arrow batches → Neo4j UNWIND (nodes with embedding ON the node)
+      4. Batch create SENT_BY, RECEIVED_BY, ABOUT edges
+      5. Neo4j vector index builds SIMILAR_TO edges (all in Neo4j, no DuckDB vectors)
+
+    Vectors live in Neo4j so RAG queries combine semantic search + graph traversal
+    in a single Cypher query.
     """
-    from email_cc.embeddings import embed_text
+    from email_cc.embeddings import embed_batch
     import numpy as np
 
     con = db_connection
-    BATCH_SIZE = 1000
+    BATCH_SIZE = 500  # smaller batches because each row now includes a 384-dim vector
 
-    # Step 1: DuckDB → Arrow table (zero-copy, no pandas overhead)
+    # Step 1: DuckDB → Arrow table (zero-copy)
     arrow_table = con.execute("""
         SELECT email_id, account, sender, subject, body_preview,
                date::VARCHAR as date, business_line,
@@ -228,16 +326,16 @@ def bulk_build_graph(db_connection) -> dict:
     if total_emails == 0:
         return {"error": "No emails in DuckDB"}
 
-    logger.info(f"Building graph from {total_emails} emails (Arrow batch mode)...")
+    logger.info(f"Building graph from {total_emails} emails (vectors on Neo4j nodes)...")
 
-    # Initialize constraints
+    # Initialize constraints + vector index
     init_constraints()
 
     driver = _get_driver()
     total_edges = 0
     total_entities = 0
 
-    # Step 2: Batch create Email nodes via UNWIND
+    # Step 2-4: For each batch: embed → create nodes with vectors → create edges
     with driver.session() as session:
         for i in range(0, total_emails, BATCH_SIZE):
             batch = arrow_table.slice(i, min(BATCH_SIZE, total_emails - i))
@@ -251,7 +349,15 @@ def bulk_build_graph(db_connection) -> dict:
                 if not row.get("date"):
                     row["date"] = datetime.utcnow().isoformat()
 
-            # Bulk create Email nodes
+            # Embed this batch (sentence-transformer, in-process)
+            texts = [(r.get("subject") or "") + " " + (r.get("body_preview") or "") for r in rows]
+            vectors = embed_batch(texts)
+
+            # Attach embedding to each row
+            for j, row in enumerate(rows):
+                row["embedding"] = vectors[j].tolist()
+
+            # Bulk create Email nodes WITH embedding
             session.run("""
                 UNWIND $rows AS row
                 MERGE (e:Email {email_id: row.email_id})
@@ -263,7 +369,8 @@ def bulk_build_graph(db_connection) -> dict:
                     e.business_line = row.business_line,
                     e.urgency_score = row.urgency_score,
                     e.action_required = row.action_required,
-                    e.status = row.status
+                    e.status = row.status,
+                    e.embedding = row.embedding
             """, rows=rows)
 
             # Bulk create Account nodes + RECEIVED_BY edges
@@ -304,79 +411,73 @@ def bulk_build_graph(db_connection) -> dict:
                         pass
 
             total_edges += len(rows) * 2  # RECEIVED_BY + SENT_BY per email
-            logger.info(f"  Batch {i // BATCH_SIZE + 1}: {min(i + BATCH_SIZE, total_emails)}/{total_emails} nodes created")
+            logger.info(f"  Batch {i // BATCH_SIZE + 1}: {min(i + BATCH_SIZE, total_emails)}/{total_emails} nodes + embeddings created")
 
-    # Step 3: Build SIMILAR_TO edges using DuckDB vector search
-    # Get all embeddings as Arrow for efficient batch processing
-    logger.info("Building SIMILAR_TO edges from vector embeddings...")
+    # Step 5: Build SIMILAR_TO edges using Neo4j's vector index
+    # Now that all nodes have embeddings, query the vector index for each email
+    logger.info("Building SIMILAR_TO edges via Neo4j vector index...")
+    similarity_edges = 0
 
-    try:
-        embeddings_arrow = con.execute("""
-            SELECT emb.email_id, emb.embedding
-            FROM email.embeddings emb
-        """).fetch_arrow_table()
+    with driver.session() as session:
+        # Get all email IDs
+        all_ids = session.run("MATCH (e:Email) WHERE e.embedding IS NOT NULL RETURN e.email_id AS eid").data()
 
-        if embeddings_arrow.num_rows > 0:
-            email_ids = embeddings_arrow.column("email_id").to_pylist()
-            vectors = np.array(embeddings_arrow.column("embedding").to_pylist())
+        edge_batch = []
+        for idx, record in enumerate(all_ids):
+            eid = record["eid"]
+            # Query Neo4j vector index for top-5 neighbors
+            neighbors = session.run("""
+                MATCH (source:Email {email_id: $eid})
+                CALL db.index.vector.queryNodes('email_embedding', 6, source.embedding)
+                YIELD node, score
+                WHERE node.email_id <> $eid AND score > 0.5
+                RETURN node.email_id AS neighbor_id, score
+                LIMIT 5
+            """, eid=eid).data()
 
-            # Compute pairwise cosine similarity in batches and create edges
-            # Use DuckDB for the vector search (HNSW index)
-            similarity_edges = 0
+            for n in neighbors:
+                edge_batch.append({
+                    "from_id": eid,
+                    "to_id": n["neighbor_id"],
+                    "score": round(n["score"], 4),
+                })
 
-            with driver.session() as session:
-                for i in range(0, len(email_ids), BATCH_SIZE):
-                    batch_ids = email_ids[i:i + BATCH_SIZE]
-                    batch_vecs = vectors[i:i + BATCH_SIZE]
+            # Flush edge batch every 1000 edges
+            if len(edge_batch) >= 1000:
+                session.run("""
+                    UNWIND $edges AS edge
+                    MATCH (e1:Email {email_id: edge.from_id})
+                    MATCH (e2:Email {email_id: edge.to_id})
+                    MERGE (e1)-[r:SIMILAR_TO]->(e2)
+                    SET r.score = edge.score
+                """, edges=edge_batch)
+                similarity_edges += len(edge_batch)
+                edge_batch = []
 
-                    # For each email in batch, find top-5 neighbors via DuckDB
-                    edge_batch = []
-                    for j, (eid, vec) in enumerate(zip(batch_ids, batch_vecs)):
-                        try:
-                            neighbors = con.execute("""
-                                SELECT emb.email_id,
-                                       array_cosine_distance(emb.embedding, ?::FLOAT[384]) as distance
-                                FROM email.embeddings emb
-                                WHERE emb.email_id != ?
-                                ORDER BY distance ASC
-                                LIMIT 5
-                            """, [vec.tolist(), eid]).fetchall()
+            if (idx + 1) % 1000 == 0:
+                logger.info(f"  SIMILAR_TO progress: {idx + 1}/{len(all_ids)} emails, {similarity_edges} edges")
 
-                            for neighbor_id, distance in neighbors:
-                                if distance < 0.5:
-                                    edge_batch.append({
-                                        "from_id": eid,
-                                        "to_id": neighbor_id,
-                                        "score": round(1.0 - distance, 4),
-                                    })
-                        except Exception:
-                            pass
+        # Flush remaining
+        if edge_batch:
+            session.run("""
+                UNWIND $edges AS edge
+                MATCH (e1:Email {email_id: edge.from_id})
+                MATCH (e2:Email {email_id: edge.to_id})
+                MERGE (e1)-[r:SIMILAR_TO]->(e2)
+                SET r.score = edge.score
+            """, edges=edge_batch)
+            similarity_edges += len(edge_batch)
 
-                    # Bulk create SIMILAR_TO edges
-                    if edge_batch:
-                        session.run("""
-                            UNWIND $edges AS edge
-                            MATCH (e1:Email {email_id: edge.from_id})
-                            MATCH (e2:Email {email_id: edge.to_id})
-                            MERGE (e1)-[r:SIMILAR_TO]->(e2)
-                            SET r.score = edge.score
-                        """, edges=edge_batch)
-                        similarity_edges += len(edge_batch)
-
-                    logger.info(f"  Similarity batch {i // BATCH_SIZE + 1}: {similarity_edges} edges so far")
-
-            total_edges += similarity_edges
-            logger.info(f"SIMILAR_TO edges created: {similarity_edges}")
-    except Exception as e:
-        logger.warning(f"Skipping SIMILAR_TO edges (embeddings may not exist): {e}")
+    total_edges += similarity_edges
 
     driver.close()
-    logger.info(f"Graph build complete: {total_emails} nodes, {total_edges} edges, {total_entities} entity links")
+    logger.info(f"Graph build complete: {total_emails} nodes (with embeddings), {total_edges} edges, {total_entities} entity links")
 
     return {
         "nodes_created": total_emails,
         "edges_created": total_edges,
         "entities_linked": total_entities,
+        "similarity_edges": similarity_edges,
     }
 
 

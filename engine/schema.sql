@@ -370,7 +370,7 @@ CREATE TABLE IF NOT EXISTS email.emails (
     has_attachments BOOLEAN DEFAULT FALSE,
     attachment_names VARCHAR
 );
-COMMENT ON TABLE email.emails IS 'All emails across 7 accounts. Central intake for executive command center. Classified by business_line and urgency. CROSS-LOB BRIDGE: business_line links emails to bakery/sportsbook/property/fitness entities.';
+COMMENT ON TABLE email.emails IS 'All emails across 7 accounts. Central intake for executive command center. Classified by business_line and urgency. CROSS-LOB BRIDGE: business_line links emails to bakery/sportsbook/property/fitness entities. NOTE: Vector embeddings stored on Neo4j (:Email) nodes, not in DuckDB. DuckDB is structured source of truth; Neo4j owns vectors + relationships.';
 COMMENT ON COLUMN email.emails.account IS 'FK to email.accounts. Which email account received this message.';
 COMMENT ON COLUMN email.emails.business_line IS 'Classified LOB: bakery, sportsbook, property, fitness, duel. CROSS-LOB KEY: enables linking emails to entities in other schemas.';
 COMMENT ON COLUMN email.emails.urgency_score IS '1-10 score. HIGH (8-9): past due, emergency, legal, deadline. MEDIUM (6-7): invoice, payment, approval. LOW (3-4): marketing, newsletter.';

@@ -17,7 +17,7 @@ from email_cc.graph import (
     label_communities_via_llm, apply_community_labels,
     classify_email_from_graph, get_graph_stats, init_constraints,
     compute_community_priorities, check_community_drift,
-    relabel_drifted_communities,
+    relabel_drifted_communities, semantic_search_graph,
 )
 
 router = APIRouter(prefix="/email", tags=["email"])
@@ -262,8 +262,14 @@ def embed():
 
 @router.post("/search")
 def search(req: SearchRequest):
-    """Semantic search across all emails. Returns ranked results by similarity."""
-    from db import get_connection
+    """Semantic search via Neo4j vector index with full graph context.
+
+    Single Cypher query returns: similar emails + community + sender + entity links.
+    This is the RAG context builder — gives the LLM everything in one call.
+    """
+    from email_cc.embeddings import embed_text
+
+    query_vec = embed_text(req.query)
 
     filters = {}
     if req.business_line:
@@ -273,9 +279,7 @@ def search(req: SearchRequest):
     if req.action_required is not None:
         filters["action_required"] = req.action_required
 
-    con = get_connection()
-    results = semantic_search(con, req.query, req.limit, filters or None)
-    con.close()
+    results = semantic_search_graph(query_vec, req.limit, filters or None)
 
     return {"query": req.query, "count": len(results), "results": results}
 
