@@ -22,7 +22,23 @@ Consolidated automation engine for Cao Holdings (Bakery Chain, ~20 stores) and W
 └─────────────────────────────────────────────────────────┘
 ```
 
-See [docs/docker-architecture.md](docs/docker-architecture.md) for full Mermaid diagrams.
+See [docs/docker-architecture.md](docs/docker-architecture.md) for Docker (dev) architecture.
+See [docs/gcp-architecture.md](docs/gcp-architecture.md) for GCP (production) architecture.
+
+### Production Target: GCP-Native
+
+The Docker stack is for local development. Production runs on GCP managed services:
+
+| Dev (Docker) | Production (GCP) |
+|---|---|
+| DuckDB | **BigQuery** |
+| n8n (Docker) | **n8n on Cloud Run** |
+| Neo4j (Docker) | **Neo4j Aura Free** |
+| Ollama | **Gemini 2.5 Flash** |
+| IMAP (passwords) | **Gmail API (service account)** |
+| sentence-transformers | **Vertex AI Embeddings** (or keep local) |
+
+Estimated production cost: **$15-25/month** (vs $0 local, but 24/7 uptime).
 
 ## Lines of Business
 
