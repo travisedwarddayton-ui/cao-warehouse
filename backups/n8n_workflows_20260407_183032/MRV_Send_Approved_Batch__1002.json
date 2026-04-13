@@ -1,0 +1,83 @@
+{
+  "id": "1002",
+  "name": "MRV Send Approved Batch",
+  "active": 0,
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "trigger",
+      "name": "Start Send",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "command": "python mrv_steps.py send BATCH_ID CAMPAIGN_ID"
+      },
+      "id": "send",
+      "name": "Send to SmartLead",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        300,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const result = JSON.parse($input.first().json.stdout);\nreturn [{ json: result }];"
+      },
+      "id": "parse-send",
+      "name": "Send Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Start Send": {
+      "main": [
+        [
+          {
+            "node": "Send to SmartLead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send to SmartLead": {
+      "main": [
+        [
+          {
+            "node": "Send Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": null,
+  "versionId": "7621d22b-4e90-42a1-aead-d1781f72d35b",
+  "triggerCount": 0,
+  "meta": null,
+  "parentFolderId": null,
+  "createdAt": "2026-04-04 15:25:05.663",
+  "updatedAt": "2026-04-04 15:25:05.663",
+  "isArchived": 0,
+  "versionCounter": 1,
+  "description": null,
+  "activeVersionId": null
+}

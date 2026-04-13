@@ -1,0 +1,278 @@
+[
+  {
+    "id": "rDEcBA2Kii0suU1R",
+    "name": "Bakery Daily Reconciliation",
+    "active": 0,
+    "file": "Bakery_Daily_Reconciliation__rDEcBA2Kii0suU1R.json"
+  },
+  {
+    "id": "YdQ7XY4YUzJH0onq",
+    "name": "Fitness Studio Churn Monitoring",
+    "active": 0,
+    "file": "Fitness_Studio_Churn_Monitoring__YdQ7XY4YUzJH0onq.json"
+  },
+  {
+    "id": "P4XfZd5X10G8y7nt",
+    "name": "Sportsbook ATH Movil Deposit Automation",
+    "active": 0,
+    "file": "Sportsbook_ATH_Movil_Deposit_Automation__P4XfZd5X10G8y7nt.json"
+  },
+  {
+    "id": "RbzWd0eQrX53NON0",
+    "name": "Email Command Center \u2014 Triage & Briefing",
+    "active": 0,
+    "file": "Email_Command_Center___Triage___Briefing__RbzWd0eQrX53NON0.json"
+  },
+  {
+    "id": "uuYKrAyd38wPvZGy",
+    "name": "Property Management Rent Monitoring",
+    "active": 0,
+    "file": "Property_Management_Rent_Monitoring__uuYKrAyd38wPvZGy.json"
+  },
+  {
+    "id": "tiqEoZAJJkjl3tzU",
+    "name": "Bakery Daily Reconciliation",
+    "active": 0,
+    "file": "Bakery_Daily_Reconciliation__tiqEoZAJJkjl3tzU.json"
+  },
+  {
+    "id": "ajXyJsOg9ZCZcsBu",
+    "name": "Fitness Studio Churn Monitoring",
+    "active": 0,
+    "file": "Fitness_Studio_Churn_Monitoring__ajXyJsOg9ZCZcsBu.json"
+  },
+  {
+    "id": "lYTCQnXlduDou8Kb",
+    "name": "dashboard-refresh",
+    "active": 0,
+    "file": "dashboard-refresh__lYTCQnXlduDou8Kb.json"
+  },
+  {
+    "id": "g3s6BzxRYYZSCDAG",
+    "name": "Sportsbook ATH Movil Deposit Automation",
+    "active": 0,
+    "file": "Sportsbook_ATH_Movil_Deposit_Automation__g3s6BzxRYYZSCDAG.json"
+  },
+  {
+    "id": "Fo0gi6JJeWZzVvGk",
+    "name": "email-briefing",
+    "active": 0,
+    "file": "email-briefing__Fo0gi6JJeWZzVvGk.json"
+  },
+  {
+    "id": "AmjNHXdYzpR4PRHJ",
+    "name": "email-ingest",
+    "active": 0,
+    "file": "email-ingest__AmjNHXdYzpR4PRHJ.json"
+  },
+  {
+    "id": "0mJOUyY4cYLdlsLz",
+    "name": "Email Command Center \u2014 Triage & Briefing",
+    "active": 0,
+    "file": "Email_Command_Center___Triage___Briefing__0mJOUyY4cYLdlsLz.json"
+  },
+  {
+    "id": "kRWyhrvSVNsfLdCR",
+    "name": "neo4j-entity-refresh",
+    "active": 0,
+    "file": "neo4j-entity-refresh__kRWyhrvSVNsfLdCR.json"
+  },
+  {
+    "id": "YW4Xxe61AMwCL2Jy",
+    "name": "Property Management Rent Monitoring",
+    "active": 0,
+    "file": "Property_Management_Rent_Monitoring__YW4Xxe61AMwCL2Jy.json"
+  },
+  {
+    "id": "gIfpF7q578b8vgPG",
+    "name": "Bakery Daily Reconciliation",
+    "active": 0,
+    "file": "Bakery_Daily_Reconciliation__gIfpF7q578b8vgPG.json"
+  },
+  {
+    "id": "P20P0RKkBgQJDCns",
+    "name": "Fitness Studio Churn Monitoring",
+    "active": 0,
+    "file": "Fitness_Studio_Churn_Monitoring__P20P0RKkBgQJDCns.json"
+  },
+  {
+    "id": "OGUDxoAyY5MhYxdS",
+    "name": "dashboard-refresh",
+    "active": 0,
+    "file": "dashboard-refresh__OGUDxoAyY5MhYxdS.json"
+  },
+  {
+    "id": "Yi4dUNp6UaoQ4CYu",
+    "name": "Sportsbook ATH Movil Deposit Automation",
+    "active": 0,
+    "file": "Sportsbook_ATH_Movil_Deposit_Automation__Yi4dUNp6UaoQ4CYu.json"
+  },
+  {
+    "id": "iwCkESdVJL3lUrCv",
+    "name": "email-briefing",
+    "active": 0,
+    "file": "email-briefing__iwCkESdVJL3lUrCv.json"
+  },
+  {
+    "id": "588kgWlwOBFf5eWn",
+    "name": "email-ingest",
+    "active": 0,
+    "file": "email-ingest__588kgWlwOBFf5eWn.json"
+  },
+  {
+    "id": "zrXlxAFzAFoABN7l",
+    "name": "Email Command Center \u2014 Triage & Briefing",
+    "active": 0,
+    "file": "Email_Command_Center___Triage___Briefing__zrXlxAFzAFoABN7l.json"
+  },
+  {
+    "id": "MPrSUqv8pj4S2T4l",
+    "name": "neo4j-entity-refresh",
+    "active": 0,
+    "file": "neo4j-entity-refresh__MPrSUqv8pj4S2T4l.json"
+  },
+  {
+    "id": "qdY6bwhhtXikPszq",
+    "name": "Property Management Rent Monitoring",
+    "active": 0,
+    "file": "Property_Management_Rent_Monitoring__qdY6bwhhtXikPszq.json"
+  },
+  {
+    "id": "6C7NiTOFramA1K0P",
+    "name": "Bakery Daily Reconciliation",
+    "active": 0,
+    "file": "Bakery_Daily_Reconciliation__6C7NiTOFramA1K0P.json"
+  },
+  {
+    "id": "7Ac6gQKXfKI5eN6a",
+    "name": "Fitness Studio Churn Monitoring",
+    "active": 0,
+    "file": "Fitness_Studio_Churn_Monitoring__7Ac6gQKXfKI5eN6a.json"
+  },
+  {
+    "id": "fHgdNJjK1rodOg9F",
+    "name": "dashboard-refresh",
+    "active": 0,
+    "file": "dashboard-refresh__fHgdNJjK1rodOg9F.json"
+  },
+  {
+    "id": "FV7ToBvLGPphVx5S",
+    "name": "Sportsbook ATH Movil Deposit Automation",
+    "active": 0,
+    "file": "Sportsbook_ATH_Movil_Deposit_Automation__FV7ToBvLGPphVx5S.json"
+  },
+  {
+    "id": "KSFQvkU8TMGaxowh",
+    "name": "email-briefing",
+    "active": 0,
+    "file": "email-briefing__KSFQvkU8TMGaxowh.json"
+  },
+  {
+    "id": "RqUrwP36qFH3g5gJ",
+    "name": "email-ingest",
+    "active": 0,
+    "file": "email-ingest__RqUrwP36qFH3g5gJ.json"
+  },
+  {
+    "id": "ynBIoiwYVLINoAIq",
+    "name": "Email Command Center \u2014 Triage & Briefing",
+    "active": 0,
+    "file": "Email_Command_Center___Triage___Briefing__ynBIoiwYVLINoAIq.json"
+  },
+  {
+    "id": "4eJX2W5373JDdBXN",
+    "name": "neo4j-entity-refresh",
+    "active": 0,
+    "file": "neo4j-entity-refresh__4eJX2W5373JDdBXN.json"
+  },
+  {
+    "id": "HMPoWOacdsAcj0q0",
+    "name": "Property Management Rent Monitoring",
+    "active": 0,
+    "file": "Property_Management_Rent_Monitoring__HMPoWOacdsAcj0q0.json"
+  },
+  {
+    "id": "cSVnEj3u1MitqiWz",
+    "name": "Bakery Daily Reconciliation",
+    "active": 0,
+    "file": "Bakery_Daily_Reconciliation__cSVnEj3u1MitqiWz.json"
+  },
+  {
+    "id": "POWrOIOOdbSvzae9",
+    "name": "Fitness Studio Churn Monitoring",
+    "active": 0,
+    "file": "Fitness_Studio_Churn_Monitoring__POWrOIOOdbSvzae9.json"
+  },
+  {
+    "id": "9TwRYjVvWfuOJpSp",
+    "name": "dashboard-refresh",
+    "active": 0,
+    "file": "dashboard-refresh__9TwRYjVvWfuOJpSp.json"
+  },
+  {
+    "id": "AczYXz8F33JUkuJI",
+    "name": "Sportsbook ATH Movil Deposit Automation",
+    "active": 0,
+    "file": "Sportsbook_ATH_Movil_Deposit_Automation__AczYXz8F33JUkuJI.json"
+  },
+  {
+    "id": "ea6VfO4HvABjoz77",
+    "name": "email-briefing",
+    "active": 0,
+    "file": "email-briefing__ea6VfO4HvABjoz77.json"
+  },
+  {
+    "id": "i5gdVJEbJpBSXL5O",
+    "name": "email-ingest",
+    "active": 0,
+    "file": "email-ingest__i5gdVJEbJpBSXL5O.json"
+  },
+  {
+    "id": "37uJBeeLdHYhGuKu",
+    "name": "Email Command Center \u2014 Triage & Briefing",
+    "active": 0,
+    "file": "Email_Command_Center___Triage___Briefing__37uJBeeLdHYhGuKu.json"
+  },
+  {
+    "id": "U2L4VILcp8lkiFx9",
+    "name": "neo4j-entity-refresh",
+    "active": 0,
+    "file": "neo4j-entity-refresh__U2L4VILcp8lkiFx9.json"
+  },
+  {
+    "id": "XzYC2bFhiL8ffCAy",
+    "name": "Property Management Rent Monitoring",
+    "active": 0,
+    "file": "Property_Management_Rent_Monitoring__XzYC2bFhiL8ffCAy.json"
+  },
+  {
+    "id": "1001",
+    "name": "MRV Outreach Quality Pipeline",
+    "active": 0,
+    "file": "MRV_Outreach_Quality_Pipeline__1001.json"
+  },
+  {
+    "id": "1002",
+    "name": "MRV Send Approved Batch",
+    "active": 0,
+    "file": "MRV_Send_Approved_Batch__1002.json"
+  },
+  {
+    "id": "1003",
+    "name": "MRV Campaign Monitor",
+    "active": 0,
+    "file": "MRV_Campaign_Monitor__1003.json"
+  },
+  {
+    "id": "1004",
+    "name": "Cookstove MRV \u2014 Data Pipeline",
+    "active": 0,
+    "file": "Cookstove_MRV___Data_Pipeline__1004.json"
+  },
+  {
+    "id": "1005",
+    "name": "Registry SOR \u2014 Sync All Sources",
+    "active": 0,
+    "file": "Registry_SOR___Sync_All_Sources__1005.json"
+  }
+]

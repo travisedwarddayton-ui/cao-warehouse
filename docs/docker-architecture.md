@@ -1,5 +1,8 @@
 # Cao Holdings — Architecture Documentation
 
+> **SUPERSEDED** — DuckDB has been removed. Neo4j is the sole database (structured data + vectors + relationships).
+> This document reflects the pre-migration design. The live architecture is Neo4j-only; see `engine/graph_db.py` for the current schema.
+
 ## System Overview
 
 Four Docker services collaborate to ingest data from 7+ business systems, classify and connect information across 5 lines of business, and surface the next best action for Carlos and his team.
@@ -53,7 +56,7 @@ graph TB
     N8N -->|"triggers"| EXTERNAL
     N8N --> DELIVERY
 
-    style ENGINE fill:#1e40af,color:#fff
+    style ENGINE fill:#a50c00,color:#fff
     style N8N fill:#ff6d00,color:#fff
     style NEO4J fill:#018bff,color:#fff
     style OLLAMA fill:#7c3aed,color:#fff
@@ -540,6 +543,6 @@ graph TD
 
     style NEO4J fill:#018bff,color:#fff
     style OLLAMA fill:#7c3aed,color:#fff
-    style ENGINE fill:#1e40af,color:#fff
+    style ENGINE fill:#a50c00,color:#fff
     style N8N fill:#ff6d00,color:#fff
 ```

@@ -1,4 +1,4 @@
-"""First-Timer Visitor Extractor — tracks walk-ins and conversions.
+"""First-Timer Visitor Extractor — writes :Visitor nodes directly to Neo4j.
 
 Currently generates mock data. Replace with front-desk system
 integration once access is confirmed with Carlos.
@@ -6,11 +6,10 @@ integration once access is confirmed with Carlos.
 Tracks: who walked in, where they heard about us, did they sign up?
 """
 
-import os
 import random
 from datetime import date, datetime
 
-import pandas as pd
+from graph_db import run_write_batch
 
 
 SOURCES = ["instagram", "google", "referral", "walk_by", "yelp", "facebook", "flyer"]
@@ -23,12 +22,8 @@ VISITOR_NAMES = [
 ]
 
 
-def extract_first_timers(target_date: date, data_dir: str) -> int:
-    """Extract first-timer walk-ins for a given date. Returns record count."""
-
-    out_dir = os.path.join(data_dir, "first_timers")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f"{target_date}.parquet")
+def extract_first_timers(target_date: date, data_dir: str = None) -> int:
+    """Extract first-timer walk-ins and write to Neo4j. Returns record count."""
 
     # TODO: Replace with front-desk system integration
     records = []
@@ -42,21 +37,29 @@ def extract_first_timers(target_date: date, data_dir: str) -> int:
             hour, minute, random.randint(0, 59)
         )
 
-        # ~40% conversion rate
         converted = random.random() < 0.4
         conversion_date = str(target_date) if converted else None
 
         records.append({
-            "visitor_id": f"V-{target_date.strftime('%Y%m%d')}-{i+1:03d}",
-            "name": random.choice(VISITOR_NAMES),
-            "date": str(target_date),
-            "visit_time": visit_time.isoformat(),
-            "source": random.choice(SOURCES),
-            "converted": converted,
+            "visitor_id":      f"V-{target_date.strftime('%Y%m%d')}-{i+1:03d}",
+            "name":            random.choice(VISITOR_NAMES),
+            "date":            str(target_date),
+            "visit_time":      visit_time.isoformat(),
+            "source":          random.choice(SOURCES),
+            "converted":       converted,
             "conversion_date": conversion_date,
         })
 
-    df = pd.DataFrame(records)
-    df.to_parquet(out_path, index=False)
+    run_write_batch("""
+        UNWIND $rows AS row
+        MERGE (v:Visitor {visitor_id: row.visitor_id})
+        SET v.name            = row.name,
+            v.date            = row.date,
+            v.visit_time      = row.visit_time,
+            v.source          = row.source,
+            v.converted       = row.converted,
+            v.conversion_date = row.conversion_date,
+            v.extracted_at    = datetime()
+    """, records)
 
     return len(records)

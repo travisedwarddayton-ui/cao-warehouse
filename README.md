@@ -300,8 +300,7 @@ cao-warehouse/
 │       ├── extractors/         # email_ingest.py, attachments.py, imap_stream.py
 │       └── classification/     # triage.py (keyword fallback)
 ├── flows/                      # n8n workflow definitions
-└── data/                       # Parquet files per LOB (gitignored)
-    ├── db/                     # warehouse.duckdb (gitignored)
+└── data/                       # Staging files per LOB (gitignored)
     ├── bakery/
     ├── sportsbook/
     ├── property/

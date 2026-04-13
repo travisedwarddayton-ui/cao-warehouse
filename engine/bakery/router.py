@@ -30,29 +30,29 @@ def health():
     return {"status": "ok", "lob": "bakery", "timestamp": datetime.utcnow().isoformat()}
 
 
-# --- Extraction: each source independently → DuckDB ---
+# --- Extraction: each source independently → Neo4j ---
 
 @router.post("/extract/pos")
 def extract_pos_data(req: DateRequest):
-    """Extract POS daily sales for all ~20 stores → DuckDB."""
+    """Extract POS daily sales for all ~20 stores → Neo4j."""
     target = req.target_date or date.today()
-    count = extract_pos(target, DATA_DIR)
+    count = extract_pos(target)
     return {"source": "pos", "target_date": str(target), "records": count}
 
 
 @router.post("/extract/r365")
 def extract_r365_data(req: DateRequest):
-    """Extract R365 imported daily sales → DuckDB."""
+    """Extract R365 imported daily sales → Neo4j."""
     target = req.target_date or date.today()
-    count = extract_r365(target, DATA_DIR)
+    count = extract_r365(target)
     return {"source": "r365", "target_date": str(target), "records": count}
 
 
 @router.post("/extract/uber")
 def extract_uber_data(req: DateRequest):
-    """Extract Uber Eats gross, commission, ads, marketing → DuckDB."""
+    """Extract Uber Eats gross, commission, ads, marketing → Neo4j."""
     target = req.target_date or date.today()
-    count = extract_uber_eats(target, DATA_DIR)
+    count = extract_uber_eats(target)
     return {"source": "uber_eats", "target_date": str(target), "records": count}
 
 
@@ -64,18 +64,18 @@ def reconcile_pos(req: ReconcileRequest):
     Match → auto-approve. Delta → flag for Amy."""
     target = req.target_date or date.today()
 
-    results = reconcile_pos_r365(target, DATA_DIR, req.auto_approve_threshold)
+    results = reconcile_pos_r365(target, req.auto_approve_threshold)
 
     approved = [r for r in results if r["status"] == "approved"]
-    flagged = [r for r in results if r["status"] == "flagged"]
+    flagged  = [r for r in results if r["status"] == "flagged"]
 
     return {
-        "task": "pos_r365_approval",
-        "target_date": str(target),
-        "total_stores": len(results),
+        "task":          "pos_r365_approval",
+        "target_date":   str(target),
+        "total_stores":  len(results),
         "auto_approved": len(approved),
-        "flagged": len(flagged),
-        "results": results,
+        "flagged":       len(flagged),
+        "results":       results,
     }
 
 
@@ -87,20 +87,20 @@ def uber_journal(req: DateRequest):
     Generate journal entries for R365."""
     target = req.target_date or date.today()
 
-    entries = generate_uber_journal_entries(target, DATA_DIR)
+    entries = generate_uber_journal_entries(target)
 
-    total_gross = round(sum(e["uber_gross"] for e in entries), 2)
-    total_net = round(sum(e["uber_net"] for e in entries), 2)
+    total_gross      = round(sum(e["uber_gross"] for e in entries), 2)
+    total_net        = round(sum(e["uber_net"] for e in entries), 2)
     total_deductions = round(total_gross - total_net, 2)
 
     return {
-        "task": "uber_journal_entries",
-        "target_date": str(target),
-        "stores": len(entries),
-        "total_gross": total_gross,
+        "task":             "uber_journal_entries",
+        "target_date":      str(target),
+        "stores":           len(entries),
+        "total_gross":      total_gross,
         "total_deductions": total_deductions,
-        "total_net": total_net,
-        "entries": entries,
+        "total_net":        total_net,
+        "entries":          entries,
     }
 
 
@@ -110,29 +110,26 @@ def uber_journal(req: DateRequest):
 def approve_pos_to_r365(req: DateRequest):
     """Push auto-approved POS reconciliation results to R365.
     TODO: Wire to R365 API once credentials available."""
-    import duckdb
+    from graph_db import run_query
 
     target = req.target_date or date.today()
-    results_path = os.path.join(DATA_DIR, "pos_r365_reconciliation", f"{target}.parquet")
 
-    if not os.path.exists(results_path):
-        raise HTTPException(status_code=404, detail=f"No reconciliation results for {target}")
+    records = run_query("""
+        MATCH (rec:Reconciliation {date: $date, status: 'approved'})-[:FOR_STORE]->(s:Store)
+        RETURN s.store_id AS store_id, rec.date AS target_date,
+               rec.pos_net_sales AS pos_net_sales, rec.r365_imported AS r365_imported,
+               rec.delta AS delta
+        ORDER BY s.store_id
+    """, {"date": str(target)})
 
-    con = duckdb.connect()
-    approved = con.execute(f"""
-        SELECT store_id, target_date, pos_net_sales, r365_imported, delta
-        FROM '{results_path}'
-        WHERE status = 'approved'
-    """).fetchdf()
-    con.close()
-
-    records = approved.to_dict(orient="records")
+    if not records:
+        raise HTTPException(status_code=404, detail=f"No approved reconciliation for {target}")
 
     return {
-        "target_date": str(target),
+        "target_date":    str(target),
         "approved_count": len(records),
-        "r365_status": "pending_integration",
-        "entries": records,
+        "r365_status":    "pending_integration",
+        "entries":        records,
     }
 
 
@@ -140,53 +137,54 @@ def approve_pos_to_r365(req: DateRequest):
 def approve_uber_to_r365(req: DateRequest):
     """Push Uber journal entries to R365.
     TODO: Wire to R365 API once credentials available."""
-    import duckdb
+    from graph_db import run_query
 
     target = req.target_date or date.today()
-    entries_path = os.path.join(DATA_DIR, "uber_journal_entries", f"{target}.parquet")
 
-    if not os.path.exists(entries_path):
+    records = run_query("""
+        MATCH (je:JournalEntry {date: $date})-[:FOR_STORE]->(s:Store)
+        RETURN s.store_id AS store_id, je.date AS target_date,
+               je.uber_gross AS uber_gross, je.commission AS commission,
+               je.ads AS ads, je.marketing AS marketing, je.uber_net AS uber_net
+        ORDER BY s.store_id
+    """, {"date": str(target)})
+
+    if not records:
         raise HTTPException(status_code=404, detail=f"No journal entries for {target}")
 
-    con = duckdb.connect()
-    entries = con.execute(f"SELECT * FROM '{entries_path}'").fetchdf()
-    con.close()
-
-    records = entries.to_dict(orient="records")
-
     return {
-        "target_date": str(target),
+        "target_date":        str(target),
         "journal_entry_count": len(records),
-        "r365_status": "pending_integration",
-        "entries": records,
+        "r365_status":        "pending_integration",
+        "entries":            records,
     }
 
 
 @router.get("/results/{target_date}")
 def get_results(target_date: date):
-    """Get all bakery results for a date."""
-    import duckdb
+    """Get all bakery results for a date from Neo4j."""
+    from graph_db import run_query
 
-    results = {}
-    con = duckdb.connect()
+    reconciliations = run_query("""
+        MATCH (rec:Reconciliation {date: $date})-[:FOR_STORE]->(s:Store)
+        RETURN s.store_id AS store_id, rec.pos_net_sales AS pos_net_sales,
+               rec.r365_imported AS r365_imported, rec.delta AS delta,
+               rec.status AS status
+        ORDER BY s.store_id
+    """, {"date": str(target_date)})
 
-    for name, subdir in [
-        ("pos_r365", "pos_r365_reconciliation"),
-        ("uber_journals", "uber_journal_entries"),
-    ]:
-        path = os.path.join(DATA_DIR, subdir, f"{target_date}.parquet")
-        if os.path.exists(path):
-            df = con.execute(f"SELECT * FROM '{path}'").fetchdf()
-            records = df.to_dict(orient="records")
-            for r in records:
-                for k, v in r.items():
-                    if isinstance(v, float) and (v != v):
-                        r[k] = None
-            results[name] = records
+    journal_entries = run_query("""
+        MATCH (je:JournalEntry {date: $date})-[:FOR_STORE]->(s:Store)
+        RETURN s.store_id AS store_id, je.uber_gross AS uber_gross,
+               je.commission AS commission, je.ads AS ads,
+               je.marketing AS marketing, je.uber_net AS uber_net
+        ORDER BY s.store_id
+    """, {"date": str(target_date)})
 
-    con.close()
-
-    if not results:
+    if not reconciliations and not journal_entries:
         raise HTTPException(status_code=404, detail=f"No results for {target_date}")
 
-    return results
+    return {
+        "pos_r365":      reconciliations,
+        "uber_journals": journal_entries,
+    }

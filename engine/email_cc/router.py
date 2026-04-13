@@ -11,7 +11,7 @@ from email_cc.extractors.email_ingest import extract_emails
 from email_cc.extractors.attachments import extract_attachments
 from email_cc.extractors.imap_stream import EmailStreamer
 from email_cc.classification.triage import classify_emails, generate_briefing
-from email_cc.embeddings import embed_emails, semantic_search, train_classifier, save_classifier, classify_single
+from email_cc.embeddings import embed_emails, semantic_search, classify_single
 from email_cc.attachments_graph import process_attachment, search_attachments
 from email_cc.graph import (
     bulk_build_graph, add_email_to_graph, detect_communities,
@@ -116,16 +116,17 @@ def stream_status():
 def extract(req: ExtractRequest):
     target = req.target_date or date.today()
 
-    email_count = extract_emails(target, DATA_DIR)
+    result = extract_emails(target, DATA_DIR)
     attachment_count = extract_attachments(target, DATA_DIR)
 
     return {
         "lob": "email",
         "target_date": str(target),
         "extracted": {
-            "emails": email_count,
+            "emails": result["total"],
             "attachments": attachment_count,
         },
+        "accounts": result["accounts"],
     }
 
 
@@ -133,58 +134,38 @@ def extract(req: ExtractRequest):
 def classify(req: ClassifyRequest):
     target = req.target_date or date.today()
 
-    results = classify_emails(target, DATA_DIR)
-    briefing = generate_briefing(target, DATA_DIR)
+    results  = classify_emails()
+    briefing = generate_briefing(target)
 
     return {
-        "lob": "email",
-        "target_date": str(target),
-        "classified": results["total"],
-        "by_urgency": results["by_urgency"],
-        "by_business_line": results["by_business_line"],
+        "lob":                   "email",
+        "target_date":           str(target),
+        "by_urgency":            results["by_urgency"],
+        "by_business_line":      results["by_business_line"],
         "action_required_count": results["action_required_count"],
-        "briefing": briefing,
+        "briefing":              briefing,
     }
 
 
 @router.get("/briefing/{target_date}")
 def get_briefing(target_date: date):
-    import duckdb
-
-    briefing_path = os.path.join(DATA_DIR, "briefings", f"{target_date}.parquet")
-    if not os.path.exists(briefing_path):
-        raise HTTPException(status_code=404, detail=f"No briefing for {target_date}")
-
-    con = duckdb.connect()
-    df = con.execute(f"SELECT * FROM '{briefing_path}'").fetchdf()
-    con.close()
-
-    records = df.to_dict(orient="records")
-    for r in records:
-        for k, v in r.items():
-            if isinstance(v, float) and (v != v):  # NaN check
-                r[k] = None
-    return records
+    from email_cc.classification.triage import generate_briefing
+    return generate_briefing(target_date)
 
 
 @router.get("/results/{target_date}")
 def get_results(target_date: date):
-    import duckdb
-
-    results_path = os.path.join(DATA_DIR, "classified", f"{target_date}.parquet")
-    if not os.path.exists(results_path):
-        raise HTTPException(status_code=404, detail=f"No results for {target_date}")
-
-    con = duckdb.connect()
-    df = con.execute(f"SELECT * FROM '{results_path}'").fetchdf()
-    con.close()
-
-    records = df.to_dict(orient="records")
-    for r in records:
-        for k, v in r.items():
-            if isinstance(v, float) and (v != v):  # NaN check
-                r[k] = None
-    return records
+    from graph_db import run_query
+    results = run_query("""
+        MATCH (e:Email)
+        WHERE toString(e.date) STARTS WITH $date
+        RETURN e.email_id AS email_id, e.subject AS subject,
+               e.sender AS sender, e.date AS date,
+               e.business_line AS business_line, e.urgency_score AS urgency_score,
+               e.action_required AS action_required, e.status AS status
+        ORDER BY e.urgency_score DESC, e.date DESC
+    """, {"date": str(target_date)})
+    return results
 
 
 # --- Embedding & Semantic Search Endpoints ---
@@ -192,72 +173,52 @@ def get_results(target_date: date):
 
 @router.post("/classify-smart")
 def classify_smart(req: ClassifyRequest):
-    """Smart classification: uses trained sklearn classifier if available, falls back to keyword triage."""
-    from db import get_connection
-    import os
+    """Smart classify: graph community neighbor vote → keyword triage fallback."""
+    from graph_db import run_query, run_write
 
     target = req.target_date or date.today()
-    classifier_path = "/app/data/db/email_classifier.pkl"
 
-    if os.path.exists(classifier_path):
-        # Trained classifier exists — use embedding-based classification
-        con = get_connection()
-        unclassified = con.execute(f"""
-            SELECT e.email_id, e.subject, e.body_preview
-            FROM email.emails e
-            WHERE e.urgency_score = 0 OR e.business_line = '' OR e.business_line IS NULL
-        """).fetchdf()
+    # Find unclassified emails
+    unclassified = run_query("""
+        MATCH (e:Email)
+        WHERE e.urgency_score IS NULL OR e.urgency_score = 0
+        RETURN e.email_id AS email_id, e.subject AS subject, e.body_preview AS body_preview
+    """)
 
-        classified_count = 0
-        action_count = 0
+    classified_count = 0
+    action_count = 0
 
-        for _, row in unclassified.iterrows():
-            result = classify_single(row["email_id"], row["subject"], row["body_preview"])
-            if result and result["confidence"] > 0.5:
-                con.execute("""
-                    UPDATE email.emails
-                    SET business_line = ?, urgency_score = ?,
-                        action_required = CASE WHEN ? >= 6 THEN true ELSE false END
-                    WHERE email_id = ?
-                """, [result["business_line"], result["urgency"], result["urgency"], row["email_id"]])
-                classified_count += 1
-                if result["urgency"] >= 6:
-                    action_count += 1
+    for row in unclassified:
+        result = classify_single(row["email_id"], row["subject"] or "", row["body_preview"] or "")
+        if result and result["confidence"] > 0.3:
+            urgency = result["urgency"]
+            run_write("""
+                MATCH (e:Email {email_id: $email_id})
+                SET e.business_line   = $business_line,
+                    e.urgency_score   = $urgency,
+                    e.action_required = ($urgency >= 6)
+            """, {
+                "email_id":      row["email_id"],
+                "business_line": result["business_line"],
+                "urgency":       urgency,
+            })
+            classified_count += 1
+            if urgency >= 6:
+                action_count += 1
 
-        con.close()
-
-        return {
-            "lob": "email",
-            "target_date": str(target),
-            "method": "trained_classifier",
-            "classified": classified_count,
-            "action_required_count": action_count,
-        }
-    else:
-        # No classifier yet — fall back to keyword triage
-        results = classify_emails(target, DATA_DIR)
-        briefing = generate_briefing(target, DATA_DIR)
-
-        return {
-            "lob": "email",
-            "target_date": str(target),
-            "method": "keyword_triage",
-            "classified": results["total"],
-            "action_required_count": results["action_required_count"],
-            "by_urgency": results["by_urgency"],
-            "by_business_line": results["by_business_line"],
-        }
+    return {
+        "lob":                   "email",
+        "target_date":           str(target),
+        "method":                "graph_community_vote",
+        "classified":            classified_count,
+        "action_required_count": action_count,
+    }
 
 
 @router.post("/embed")
 def embed():
-    """Embed all unembedded emails in the warehouse. Run after extract."""
-    from db import get_connection
-
-    con = get_connection()
-    count = embed_emails(con)
-    con.close()
-
+    """Embed all unembedded :Email nodes. Stores vectors directly on nodes."""
+    count = embed_emails()
     return {"embedded": count}
 
 
@@ -287,27 +248,13 @@ def search(req: SearchRequest):
 
 @router.post("/train-classifier")
 def train():
-    """Cluster embeddings and return samples for LLM labeling."""
-    from db import get_connection
+    """Trigger community detection — replaces KMeans clustering.
 
-    con = get_connection()
-    result = train_classifier(con)
-    con.close()
-
-    if "error" in result:
-        raise HTTPException(status_code=400, detail=result["error"])
-
-    # Store the cluster result in memory for save_classifier
-    global _cluster_result
-    _cluster_result = result
-
-    # Return cluster samples (without numpy arrays)
-    return {
-        "n_clusters": result["n_clusters"],
-        "total_emails": result["total_emails"],
-        "k_selection": result.get("k_selection"),
-        "clusters": result["clusters"],
-    }
+    Louvain runs on SIMILAR_TO edges and auto-discovers communities.
+    No k to choose, no pickle, no retraining.
+    """
+    stats = detect_communities()
+    return {"status": "communities_detected", "stats": stats}
 
 
 @router.post("/save-classifier")
@@ -315,24 +262,16 @@ def save_labels(req: ClusterLabelRequest):
     """Save classifier after LLM labels the clusters from /train-classifier."""
     global _cluster_result
 
-    if not _cluster_result:
-        raise HTTPException(
-            status_code=400,
-            detail="No cluster result in memory. Run /train-classifier first.",
-        )
-
-    save_classifier(_cluster_result, req.label_map)
-    _cluster_result = None
-
-    return {"status": "classifier_saved"}
+    apply_community_labels(req.label_map)
+    return {"status": "labels_applied"}
 
 
 @router.post("/label-clusters")
 def label_clusters(req: LabelClustersRequest):
     """Send cluster samples to LLM for automatic labeling. Returns label_map for /save-classifier."""
-    import httpx
+    import anthropic
+    import json as json_mod
 
-    ollama_url = os.environ.get("OLLAMA_URL", "http://ollama:11434")
     clusters = req.clusters
 
     prompt = "You are classifying email clusters for a business owner who runs a bakery chain (~20 stores), a sportsbook in Puerto Rico, rental properties, and fitness studios.\n\n"
@@ -348,36 +287,25 @@ def label_clusters(req: LabelClustersRequest):
     prompt += '{"0": {"business_line": "bakery", "urgency": 6, "name": "POS daily reports"}, "1": {...}, ...}\n'
 
     try:
-        resp = httpx.post(
-            f"{ollama_url}/api/generate",
-            json={
-                "model": "smollm2:1.7b",
-                "prompt": prompt,
-                "stream": False,
-                "format": "json",
-            },
-            timeout=120.0,
+        client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY", ""))
+        msg = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=1024,
+            messages=[{"role": "user", "content": prompt}],
         )
-        resp.raise_for_status()
-        result = resp.json()
-        label_text = result.get("response", "{}")
-
-        import json as json_mod
-        label_map = json_mod.loads(label_text)
-
+        label_map = json_mod.loads(msg.content[0].text)
         return {"label_map": label_map}
 
     except Exception as e:
         # Fallback: auto-label based on account distribution
         label_map = {}
         account_to_lob = {
-            "carlos@lapanaderia.com": "bakery",
-            "carlos@sportsbook-pr.com": "sportsbook",
-            "carlos@devaronaproperty.com": "property",
-            "carlos@duelfitness.com": "fitness",
-            "admin@duelfitness.com": "fitness",
-            "carlos@devarona.com": "executive",
-            "carlos.devarona@gmail.com": "executive",
+            "Cdevarona5@gmail.com": "executive",
+            "Carlos@duorecovery.com": "fitness",
+            "Carlos@rpmmiami.com": "property",
+            "Cdevarona@wininpr.com": "sportsbook",
+            "Accounting@wininpr.com": "sportsbook",
+            "Caorlos@caobakerycafe.com": "bakery",
         }
         for cid, info in clusters.items():
             top_account = max(info.get("sample_accounts", {}), key=info.get("sample_accounts", {}).get, default="")
@@ -400,13 +328,9 @@ _cluster_result = None
 
 @router.post("/graph/build")
 def build_graph():
-    """One-time: build full email graph in Neo4j from DuckDB data."""
-    from db import get_connection
-
+    """Build/refresh email graph — embed unembedded nodes, wire SIMILAR_TO edges."""
     init_constraints()
-    con = get_connection()
-    result = bulk_build_graph(con)
-    con.close()
+    result = bulk_build_graph()
 
     if "error" in result:
         raise HTTPException(status_code=400, detail=result["error"])

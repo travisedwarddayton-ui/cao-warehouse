@@ -57,15 +57,15 @@ def health():
 def extract(req: ExtractRequest):
     target = req.target_date or date.today()
 
-    deposit_count = extract_deposits(target, DATA_DIR)
-    player_count = extract_players(target, DATA_DIR)
+    deposit_count = extract_deposits(target)
+    player_count  = extract_players(target)
 
     return {
-        "lob": "sportsbook",
-        "target_date": str(target),
+        "lob":          "sportsbook",
+        "target_date":  str(target),
         "extracted": {
             "deposits": deposit_count,
-            "players": player_count,
+            "players":  player_count,
         },
     }
 
@@ -74,10 +74,9 @@ def extract(req: ExtractRequest):
 def validate(req: ValidateRequest):
     target = req.target_date or date.today()
 
-    results = validate_deposits(target, DATA_DIR)
-
+    results      = validate_deposits(target)
     auto_credited = [r for r in results if r["decision"] == "auto_credit"]
-    flagged = [r for r in results if r["decision"] != "auto_credit"]
+    flagged       = [r for r in results if r["decision"] != "auto_credit"]
 
     return ValidateResponse(
         target_date=str(target),
@@ -93,19 +92,20 @@ def validate(req: ValidateRequest):
 
 @router.get("/results/{target_date}")
 def get_results(target_date: date):
-    import duckdb
+    """Get deposit validation results for a date from Neo4j."""
+    from graph_db import run_query
 
-    results_path = os.path.join(DATA_DIR, "validations", f"{target_date}.parquet")
-    if not os.path.exists(results_path):
+    records = run_query("""
+        MATCH (v:Validation)-[:FOR_DEPOSIT]->(d:SBDeposit {date: $date})
+        RETURN d.deposit_id AS deposit_id, toString(d.timestamp) AS timestamp,
+               d.depositor_name AS depositor_name, d.depositor_phone AS depositor_phone,
+               d.amount AS amount, v.decision AS decision,
+               v.phone_match AS phone_match, v.account_suspended AS account_suspended,
+               v.new_balance AS new_balance
+        ORDER BY d.timestamp
+    """, {"date": str(target_date)})
+
+    if not records:
         raise HTTPException(status_code=404, detail=f"No results for {target_date}")
 
-    con = duckdb.connect()
-    df = con.execute(f"SELECT * FROM '{results_path}'").fetchdf()
-    con.close()
-
-    records = df.to_dict(orient="records")
-    for r in records:
-        for k, v in r.items():
-            if isinstance(v, float) and (v != v):  # NaN check
-                r[k] = None
     return records

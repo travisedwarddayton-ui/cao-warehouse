@@ -1,14 +1,13 @@
-"""Member Roster Extractor — pulls member data from gym management system.
+"""Member Roster Extractor — writes :Member nodes directly to Neo4j.
 
-Currently generates mock data. Replace with API integration
-once system access is confirmed with Carlos.
+Currently generates mock data. Replace with gym management system
+integration once access is confirmed with Carlos.
 """
 
-import os
 import random
 from datetime import date, timedelta
 
-import pandas as pd
+from graph_db import run_write_batch
 
 
 FIRST_NAMES = [
@@ -41,14 +40,14 @@ def _generate_mock_members() -> list[dict]:
         join_date = date.today() - timedelta(days=random.randint(30, 730))
 
         members.append({
-            "member_id": f"M{i+1:03d}",
-            "name": f"{first} {last}",
-            "email": f"{first.lower()}.{last.lower()}@email.com",
-            "phone": f"+1305555{1000+i}",
-            "plan_type": plan,
+            "member_id":    f"M{i+1:03d}",
+            "name":         f"{first} {last}",
+            "email":        f"{first.lower()}.{last.lower()}@email.com",
+            "phone":        f"+1305555{1000+i}",
+            "plan_type":    plan,
             "monthly_rate": PLAN_RATES[plan],
-            "join_date": str(join_date),
-            "status": status,
+            "join_date":    str(join_date),
+            "status":       status,
         })
 
     return members
@@ -57,16 +56,21 @@ def _generate_mock_members() -> list[dict]:
 MOCK_MEMBERS = _generate_mock_members()
 
 
-def extract_members(target_date: date, data_dir: str) -> int:
-    """Extract current member roster. Returns record count."""
-
-    out_dir = os.path.join(data_dir, "members")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f"{target_date}.parquet")
+def extract_members(target_date: date, data_dir: str = None) -> int:
+    """Extract current member roster and write to Neo4j. Returns record count."""
 
     # TODO: Replace with gym management system API call
-    df = pd.DataFrame(MOCK_MEMBERS)
-    df["snapshot_date"] = str(target_date)
-    df.to_parquet(out_path, index=False)
+    run_write_batch("""
+        UNWIND $rows AS row
+        MERGE (m:Member {member_id: row.member_id})
+        SET m.name         = row.name,
+            m.email        = row.email,
+            m.phone        = row.phone,
+            m.plan_type    = row.plan_type,
+            m.monthly_rate = row.monthly_rate,
+            m.join_date    = row.join_date,
+            m.status       = row.status,
+            m.extracted_at = datetime()
+    """, MOCK_MEMBERS)
 
     return len(MOCK_MEMBERS)

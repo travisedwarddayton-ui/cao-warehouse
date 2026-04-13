@@ -52,17 +52,17 @@ def health():
 def extract(req: ExtractRequest):
     target = req.target_date or date.today()
 
-    member_count = extract_members(target, DATA_DIR)
-    first_timer_count = extract_first_timers(target, DATA_DIR)
-    attendance_count = extract_attendance(target, DATA_DIR)
+    member_count     = extract_members(target)
+    first_timer_count = extract_first_timers(target)
+    attendance_count = extract_attendance(target)
 
     return {
-        "lob": "fitness",
-        "target_date": str(target),
+        "lob":          "fitness",
+        "target_date":  str(target),
         "extracted": {
-            "members": member_count,
+            "members":      member_count,
             "first_timers": first_timer_count,
-            "attendance": attendance_count,
+            "attendance":   attendance_count,
         },
     }
 
@@ -71,11 +71,10 @@ def extract(req: ExtractRequest):
 def churn(req: ChurnRequest):
     week_end = req.week_end_date or date.today()
 
-    results = analyze_churn(week_end, DATA_DIR)
-
-    at_risk = [r for r in results if r["risk_score"] >= 0.5]
+    results   = analyze_churn(week_end)
+    at_risk   = [r for r in results if r["risk_score"] >= 0.5]
     declining = [r for r in results if r["trend"] == "declining"]
-    stable = [r for r in results if r["trend"] == "stable"]
+    stable    = [r for r in results if r["trend"] == "stable"]
     improving = [r for r in results if r["trend"] == "improving"]
 
     return ChurnResponse(
@@ -91,19 +90,20 @@ def churn(req: ChurnRequest):
 
 @router.get("/results/{target_date}")
 def get_results(target_date: date):
-    import duckdb
+    """Get churn risk analysis for a week from Neo4j."""
+    from graph_db import run_query
 
-    results_path = os.path.join(DATA_DIR, "churn_risk", f"{target_date}.parquet")
-    if not os.path.exists(results_path):
-        raise HTTPException(status_code=404, detail=f"No results for {target_date}")
+    records = run_query("""
+        MATCH (cr:ChurnRisk {week_ending: $week_end})-[:FOR_MEMBER]->(m:Member)
+        RETURN m.member_id AS member_id, m.name AS name, m.plan_type AS plan_type,
+               cr.visits_this_week AS visits_this_week,
+               cr.visits_prior_week AS visits_prior_week,
+               cr.trend AS trend, cr.risk_score AS risk_score,
+               cr.week_ending AS week_ending
+        ORDER BY cr.risk_score DESC
+    """, {"week_end": str(target_date)})
 
-    con = duckdb.connect()
-    df = con.execute(f"SELECT * FROM '{results_path}'").fetchdf()
-    con.close()
+    if not records:
+        raise HTTPException(status_code=404, detail=f"No churn analysis for {target_date}")
 
-    records = df.to_dict(orient="records")
-    for r in records:
-        for k, v in r.items():
-            if isinstance(v, float) and (v != v):  # NaN check
-                r[k] = None
     return records

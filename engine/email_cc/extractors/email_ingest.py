@@ -1,238 +1,272 @@
-"""Multi-Account Email Extractor — pulls emails from 7 IMAP accounts.
+"""Multi-Account Email Extractor — pulls emails from Carlos's 6 IMAP accounts.
 
-Currently generates mock data. Replace with IMAP extraction
-once Carlos provides credentials for all 7 accounts.
+Connects to real IMAP servers, fetches emails for a given date,
+parses structured fields, and writes :Email nodes directly to Neo4j.
 
-Accounts:
-  1. carlos@devarona.com         (primary — 24,452 unread)
-  2. carlos@lapanaderia.com      (bakery ops)
-  3. carlos@sportsbook-pr.com    (sportsbook ops)
-  4. carlos@devaronaproperty.com  (real estate)
-  5. carlos@duelfitness.com      (gym / fitness)
-  6. admin@duelfitness.com        (gym admin)
-  7. carlos.devarona@gmail.com   (personal / overflow)
+Accounts (from Carlos's credential sheet):
+  1. Cdevarona5@gmail.com           (personal)       → Google
+  2. Carlos@duorecovery.com         (wellness/gym)    → Google Workspace
+  3. Carlos@rpmmiami.com            (property mgmt)   → Microsoft 365
+  4. Cdevarona@wininpr.com          (sportsbook)      → Google Workspace
+  5. Accounting@wininpr.com         (sportsbook acct) → Google Workspace
+  6. Caorlos@caobakerycafe.com      (bakery)          → Google Workspace
 """
 
+import email
+import email.header
+import email.utils
+import imaplib
+import json
+import logging
 import os
-import random
 from datetime import date, datetime
+from dataclasses import dataclass
 
-import pandas as pd
+from graph_db import run_write_batch
 
+logger = logging.getLogger(__name__)
 
-ACCOUNTS = [
-    "carlos@devarona.com",
-    "carlos@lapanaderia.com",
-    "carlos@sportsbook-pr.com",
-    "carlos@devaronaproperty.com",
-    "carlos@duelfitness.com",
-    "admin@duelfitness.com",
-    "carlos.devarona@gmail.com",
+# Account → LOB mapping
+ACCOUNT_LOB = {
+    "Cdevarona5@gmail.com":       "executive",
+    "Carlos@duorecovery.com":     "fitness",
+    "Carlos@rpmmiami.com":        "property",
+    "Cdevarona@wininpr.com":      "sportsbook",
+    "Accounting@wininpr.com":     "sportsbook",
+    "Caorlos@caobakerycafe.com":  "bakery",
+}
+
+# IMAP host per domain (determined from MX records)
+DOMAIN_IMAP = {
+    "gmail.com":          {"host": "imap.gmail.com",          "port": 993},
+    "duorecovery.com":    {"host": "imap.gmail.com",          "port": 993},
+    "rpmmiami.com":       {"host": "outlook.office365.com",   "port": 993},
+    "wininpr.com":        {"host": "imap.gmail.com",          "port": 993},
+    "caobakerycafe.com":  {"host": "imap.gmail.com",          "port": 993},
+}
+
+# Default accounts config — overridden by IMAP_ACCOUNTS_JSON env var
+DEFAULT_ACCOUNTS = [
+    {"email": "Cdevarona5@gmail.com",       "password": "", "host": "imap.gmail.com",        "port": 993, "lob": "executive"},
+    {"email": "Carlos@duorecovery.com",     "password": "", "host": "imap.gmail.com",        "port": 993, "lob": "fitness"},
+    {"email": "Carlos@rpmmiami.com",        "password": "", "host": "outlook.office365.com", "port": 993, "lob": "property"},
+    {"email": "Cdevarona@wininpr.com",      "password": "", "host": "imap.gmail.com",        "port": 993, "lob": "sportsbook"},
+    {"email": "Accounting@wininpr.com",     "password": "", "host": "imap.gmail.com",        "port": 993, "lob": "sportsbook"},
+    {"email": "Caorlos@caobakerycafe.com",  "password": "", "host": "imap.gmail.com",        "port": 993, "lob": "bakery"},
 ]
 
-# Weighted distribution — primary account gets the most email
-ACCOUNT_WEIGHTS = [0.35, 0.15, 0.12, 0.12, 0.10, 0.06, 0.10]
 
-BUSINESS_LINES = ["bakery", "sportsbook", "property", "fitness", "duel"]
-
-# Realistic email subjects per business line
-SUBJECTS = {
-    "bakery": [
-        "RE: Flour order — delivery delayed until Thursday",
-        "Health inspection scheduled for next week",
-        "New wholesale pricing from Caribbean Distributors",
-        "Staff schedule conflict — need coverage Saturday",
-        "Catering order: 200 pastries for Banco Popular event",
-        "Walk-in cooler repair quote attached",
-        "Monthly P&L report — La Panaderia",
-        "Instagram promo idea for Easter weekend",
-        "Supplier invoice #4521 — past due",
-        "New location lease renewal — terms attached",
-    ],
-    "sportsbook": [
-        "ATH Movil deposit flagged — phone mismatch",
-        "Weekly player activity report",
-        "Compliance update: new PR Gaming Commission rules",
-        "VIP player requesting higher limits",
-        "System downtime scheduled Sunday 2-4am",
-        "Revenue report — week ending March 10",
-        "New promotional odds for MLB opening day",
-        "Player complaint: withdrawal not processed",
-        "Licensing renewal — documents needed by March 30",
-        "Partnership inquiry from ESPN Deportes",
-    ],
-    "property": [
-        "Tenant complaint: AC unit not working (Unit 4B)",
-        "Property tax assessment — Condado building",
-        "Lease agreement draft for new tenant review",
-        "Insurance renewal quote — all properties",
-        "Contractor bid for lobby renovation",
-        "Rent collection update — 3 units past due",
-        "HOA meeting minutes attached",
-        "Potential buyer inquiry — Isla Verde property",
-        "Plumbing emergency — 2nd floor water leak",
-        "Monthly property management report",
-    ],
-    "fitness": [
-        "Membership cancellation request — Maria Rodriguez",
-        "Equipment maintenance: treadmill #7 broken",
-        "Personal trainer scheduling conflict",
-        "Monthly membership revenue report",
-        "New class schedule proposal — Q2",
-        "Member complaint: locker room cleanliness",
-        "Sponsorship offer from Gatorade PR",
-        "Fire safety inspection — March 20",
-        "Protein supplier price increase notice",
-        "Social media campaign results — February",
-    ],
-    "duel": [
-        "Duel Fitness app update — v2.3 ready for review",
-        "Challenge feature bug report from beta users",
-        "Marketing budget approval needed for April",
-        "Partnership proposal: local MMA gym",
-        "User acquisition metrics — February report",
-        "App store review response needed (1-star)",
-        "Payment processing issue — Stripe webhook errors",
-        "Investor update meeting — schedule confirmation",
-        "New feature request: group challenges",
-        "Server costs exceeding budget — AWS alert",
-    ],
-}
-
-# Senders per business line
-SENDERS = {
-    "bakery": [
-        "maria.kitchen@lapanaderia.com",
-        "distribuidores.caribe@gmail.com",
-        "inspector@saludpr.gov",
-        "accounting@lapanaderia.com",
-        "events@bancopopular.com",
-    ],
-    "sportsbook": [
-        "ops@sportsbook-pr.com",
-        "compliance@prgaming.gov",
-        "support@sportsbook-pr.com",
-        "vip.relations@sportsbook-pr.com",
-        "partnerships@espndeportes.com",
-    ],
-    "property": [
-        "tenant4b@gmail.com",
-        "assessor@haciendapr.gov",
-        "legal@devaronaproperty.com",
-        "insurance@universal-ins.com",
-        "maintenance@devaronaproperty.com",
-    ],
-    "fitness": [
-        "frontdesk@duelfitness.com",
-        "trainer.jose@duelfitness.com",
-        "members@duelfitness.com",
-        "sponsorship@gatorade.com",
-        "maintenance@duelfitness.com",
-    ],
-    "duel": [
-        "dev@duelfitness.com",
-        "beta.feedback@duelfitness.com",
-        "marketing@duelfitness.com",
-        "investors@devarona.com",
-        "aws-alerts@amazon.com",
-    ],
-}
-
-# Body previews (first ~100 chars)
-BODY_PREVIEWS = {
-    "bakery": [
-        "Hi Carlos, just got word from the driver that the flour shipment won't arrive until Thursday morning...",
-        "This is to confirm your health inspection has been scheduled for March 20 at 10:00 AM...",
-        "We've updated our wholesale pricing effective April 1. Please review the attached price list...",
-        "Carlos, I can't make my Saturday shift. Ana said she might be able to cover but needs confirmation...",
-        "We'd like to order 200 assorted pastries for our corporate event on March 28. Can you accommodate...",
-    ],
-    "sportsbook": [
-        "Deposit ATH-20260314-0008 flagged: phone +17875559901 does not match any registered player...",
-        "Weekly summary: 342 active players, $45,200 in deposits, $38,100 in withdrawals...",
-        "Important: New regulations require enhanced KYC for deposits over $3,000 effective April 15...",
-        "Player P005 (Luis Garcia) is requesting a credit limit increase from $5,000 to $10,000...",
-        "Scheduled maintenance this Sunday from 2:00 AM to 4:00 AM. All services will be temporarily...",
-    ],
-    "property": [
-        "Mr. De Varona, the AC in my unit has been broken for 3 days. It's unbearable. Please send...",
-        "Your 2026 property tax assessment for the Condado Ave property is attached. Payment due May 1...",
-        "Please review the attached lease draft for the new commercial tenant. Key terms on page 3...",
-        "Your insurance policies are up for renewal. We've prepared quotes from 3 carriers...",
-        "Here's the bid for the lobby renovation. Total estimate: $47,500. Timeline: 6 weeks...",
-    ],
-    "fitness": [
-        "I'd like to cancel my membership effective April 1. My member ID is DF-2847. Please confirm...",
-        "Treadmill #7 is making a grinding noise and has been taken out of service. Repair estimate...",
-        "Jose and Maria both want the 6 PM Tuesday slot. We need to figure out the schedule for Q2...",
-        "February revenue: $32,400 in memberships, $8,200 in personal training, $3,100 in merchandise...",
-        "Proposing we add a 5:30 AM HIIT class and a Saturday yoga session. Market research shows...",
-    ],
-    "duel": [
-        "Version 2.3 is ready for your review. Key changes: improved matchmaking, new leaderboard UI...",
-        "3 beta users reported a crash when completing challenges. Stack trace and device info attached...",
-        "We need your approval on the $15K April marketing budget. Breakdown: $8K social, $5K influencer...",
-        "Local MMA gym 'Combate PR' wants to explore a partnership for in-app challenges. Contact is...",
-        "February stats: 2,847 MAU (+12%), 45% D7 retention, $4.2 avg revenue per user...",
-    ],
-}
+def _get_accounts() -> list[dict]:
+    """Load IMAP accounts from env var, fall back to defaults."""
+    accounts_json = os.environ.get("IMAP_ACCOUNTS_JSON", "")
+    if accounts_json:
+        return json.loads(accounts_json)
+    return DEFAULT_ACCOUNTS
 
 
-def extract_emails(target_date: date, data_dir: str) -> int:
-    """Extract emails from all 7 accounts for a given date. Returns record count."""
+def _connect_imap(acct: dict) -> imaplib.IMAP4_SSL:
+    """Connect and authenticate to an IMAP account."""
+    conn = imaplib.IMAP4_SSL(acct["host"], acct.get("port", 993))
+    conn.login(acct["email"], acct["password"])
+    conn.select("INBOX")
+    return conn
 
-    out_dir = os.path.join(data_dir, "emails")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f"{target_date}.parquet")
 
-    # TODO: Replace with IMAP extraction for each account
-    # 1. Connect to each IMAP account
-    # 2. Search for emails received on target_date
-    # 3. Parse: sender, subject, body_preview, attachments
-    records = []
-    num_emails = random.randint(55, 80)
+def _parse_message(raw: bytes, account_email: str) -> dict | None:
+    """Parse raw email bytes into a structured record."""
+    try:
+        msg = email.message_from_bytes(raw)
 
-    for i in range(num_emails):
-        # Pick account weighted toward primary
-        account = random.choices(ACCOUNTS, weights=ACCOUNT_WEIGHTS, k=1)[0]
+        # Sender
+        sender_raw = msg.get("From", "")
+        _, sender_addr = email.utils.parseaddr(sender_raw)
+        sender = sender_addr or sender_raw
 
-        # Pick business line (correlates loosely with account)
-        if account == "carlos@lapanaderia.com":
-            biz = "bakery"
-        elif account == "carlos@sportsbook-pr.com":
-            biz = "sportsbook"
-        elif account == "carlos@devaronaproperty.com":
-            biz = "property"
-        elif account in ("carlos@duelfitness.com", "admin@duelfitness.com"):
-            biz = random.choice(["fitness", "duel"])
-        else:
-            biz = random.choice(BUSINESS_LINES)
+        # Subject (decode MIME-encoded headers)
+        subject = msg.get("Subject", "(no subject)")
+        if subject:
+            decoded = email.header.decode_header(subject)
+            subject = " ".join(
+                part.decode(enc or "utf-8") if isinstance(part, bytes) else part
+                for part, enc in decoded
+            )
 
-        hour = random.randint(5, 23)
-        minute = random.randint(0, 59)
-        timestamp = datetime(
-            target_date.year, target_date.month, target_date.day,
-            hour, minute, random.randint(0, 59)
+        # Date
+        date_str = msg.get("Date", "")
+        parsed_date = (
+            email.utils.parsedate_to_datetime(date_str)
+            if date_str
+            else datetime.utcnow()
         )
 
-        subject = random.choice(SUBJECTS[biz])
-        sender = random.choice(SENDERS[biz])
-        preview = random.choice(BODY_PREVIEWS[biz])
+        # Body preview (first 500 chars of plain text)
+        body_preview = ""
+        if msg.is_multipart():
+            for part in msg.walk():
+                if part.get_content_type() == "text/plain":
+                    payload = part.get_payload(decode=True)
+                    if payload:
+                        body_preview = payload.decode("utf-8", errors="replace")[:500]
+                        break
+        else:
+            payload = msg.get_payload(decode=True)
+            if payload:
+                body_preview = payload.decode("utf-8", errors="replace")[:500]
 
-        records.append({
-            "email_id": f"EMAIL-{target_date.strftime('%Y%m%d')}-{i+1:04d}",
-            "account": account,
+        # Attachments
+        attachment_names = []
+        if msg.is_multipart():
+            for part in msg.walk():
+                filename = part.get_filename()
+                if filename:
+                    attachment_names.append(filename)
+
+        message_id = msg.get("Message-ID", f"unknown-{hash(raw) % 100000}")
+        ts = parsed_date.strftime("%Y%m%d-%H%M%S")
+        email_id = f"EMAIL-{ts}-{hash(message_id) % 100000:05d}"
+
+        return {
+            "email_id": email_id,
+            "account": account_email,
             "sender": sender,
             "subject": subject,
-            "body_preview": preview,
-            "date": timestamp.isoformat(),
-            "business_line": biz,
-            "urgency_score": 0,  # will be set by classification
-            "action_required": False,  # will be set by classification
+            "body_preview": body_preview.replace("\n", " ").strip(),
+            "date": parsed_date.isoformat(),
+            "business_line": ACCOUNT_LOB.get(account_email, "executive"),
+            "urgency_score": 0,
+            "action_required": False,
             "status": "unresolved",
-        })
+            "message_id": message_id,
+            "has_attachments": len(attachment_names) > 0,
+            "attachment_names": ",".join(attachment_names),
+        }
+    except Exception as e:
+        logger.error(f"[{account_email}] Failed to parse email: {e}")
+        return None
 
-    df = pd.DataFrame(records)
-    df.to_parquet(out_path, index=False)
 
-    return len(records)
+def _fetch_emails_for_account(acct: dict, target_date: date) -> tuple[list[dict], str]:
+    """Connect to one IMAP account and fetch all emails for target_date.
+
+    Returns (records, status) where status is one of:
+      'ok'           — connected and fetched
+      'skipped'      — no password configured
+      'auth_failed'  — login rejected (likely needs App Password)
+      'conn_failed'  — network/host error
+      'fetch_failed' — connected but fetch errored
+    """
+    account_email = acct["email"]
+
+    if not acct.get("password"):
+        logger.warning(f"[{account_email}] No password configured, skipping")
+        return [], "skipped"
+
+    try:
+        conn = _connect_imap(acct)
+    except imaplib.IMAP4.error as e:
+        err = str(e).lower()
+        if "auth" in err or "login" in err or "credentials" in err or "invalid" in err:
+            logger.error(
+                f"[{account_email}] AUTH FAILED on {acct['host']} — "
+                f"likely needs App Password. Google: myaccount.google.com/apppasswords | "
+                f"Microsoft: account.live.com/proofs/AppPassword. Error: {e}"
+            )
+            return [], "auth_failed"
+        logger.error(f"[{account_email}] IMAP error on {acct['host']}: {e}")
+        return [], "conn_failed"
+    except Exception as e:
+        logger.error(f"[{account_email}] IMAP connection failed ({acct['host']}): {e}")
+        return [], "conn_failed"
+
+    records = []
+    try:
+        date_str = target_date.strftime("%d-%b-%Y")
+        imap_status, data = conn.search(None, f'(SINCE "{date_str}")')
+
+        if imap_status != "OK" or not data[0]:
+            logger.info(f"[{account_email}] No emails for {target_date}")
+            return [], "ok"
+
+        uids = data[0].split()
+        logger.info(f"[{account_email}] Found {len(uids)} emails since {target_date}")
+
+        for uid in uids:
+            imap_status, msg_data = conn.fetch(uid, "(RFC822)")
+            if imap_status == "OK" and msg_data[0]:
+                raw = msg_data[0][1]
+                parsed = _parse_message(raw, account_email)
+                if parsed:
+                    email_date = datetime.fromisoformat(parsed["date"]).date()
+                    if email_date == target_date:
+                        records.append(parsed)
+    except Exception as e:
+        logger.error(f"[{account_email}] Fetch failed: {e}")
+        return records, "fetch_failed"
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+    logger.info(f"[{account_email}] Extracted {len(records)} emails for {target_date}")
+    return records, "ok"
+
+
+def extract_emails(target_date: date, data_dir: str = None) -> dict:
+    """Extract emails from all 6 IMAP accounts for a given date.
+
+    Called by n8n email-ingest flow (every 5 min) via POST /email/extract.
+    Writes :Email nodes directly to Neo4j (MERGE on email_id = deduplication).
+
+    Returns dict with per-account status so n8n/logs show exactly what worked.
+    """
+    accounts = _get_accounts()
+
+    all_records = []
+    account_status = {}
+
+    for acct in accounts:
+        records, status = _fetch_emails_for_account(acct, target_date)
+        account_status[acct["email"]] = {
+            "status": status,
+            "count": len(records),
+            "lob": acct.get("lob", ACCOUNT_LOB.get(acct["email"], "unknown")),
+        }
+        all_records.extend(records)
+
+    # Summary log
+    ok = [e for e, s in account_status.items() if s["status"] == "ok"]
+    failed = [e for e, s in account_status.items() if s["status"] in ("auth_failed", "conn_failed", "fetch_failed")]
+    skipped = [e for e, s in account_status.items() if s["status"] == "skipped"]
+
+    if failed:
+        logger.warning(f"IMAP failures: {failed}")
+    logger.info(f"Extract done: {len(ok)} ok, {len(failed)} failed, {len(skipped)} skipped, {len(all_records)} emails total")
+
+    # Write to Neo4j — MERGE deduplicates by email_id
+    if all_records:
+        run_write_batch("""
+            UNWIND $rows AS row
+            MERGE (e:Email {email_id: row.email_id})
+            SET e.account          = row.account,
+                e.sender           = row.sender,
+                e.subject          = row.subject,
+                e.body_preview     = row.body_preview,
+                e.date             = datetime(row.date),
+                e.business_line    = row.business_line,
+                e.urgency_score    = row.urgency_score,
+                e.action_required  = row.action_required,
+                e.status           = row.status,
+                e.message_id       = row.message_id,
+                e.has_attachments  = row.has_attachments,
+                e.attachment_names = row.attachment_names
+            MERGE (a:Account {email: row.account})
+            MERGE (e)-[:RECEIVED_BY]->(a)
+            MERGE (c:Contact {email: row.sender})
+            MERGE (e)-[:SENT_BY]->(c)
+        """, all_records)
+
+    return {
+        "total": len(all_records),
+        "accounts": account_status,
+    }

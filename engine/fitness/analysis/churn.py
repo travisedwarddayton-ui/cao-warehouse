@@ -1,118 +1,88 @@
-"""Churn Analysis — DuckDB-based churn risk scoring.
+"""Churn analysis — Cypher, no DuckDB.
 
-Compares weekly attendance patterns to identify at-risk members.
-Rule: if visits_this_week < visits_prior_week -> declining -> risk score rises.
+Compares this-week vs prior-week :Attendance counts per :Member.
+Writes :ChurnRisk nodes with risk_score, trend, and visit counts.
+
+Risk rules:
+  0.9 — zero visits both weeks (ghost)
+  0.85 — zero this week, had visits prior (just stopped)
+  0.3-0.8 — declining proportional to drop rate
+  0.2 — stable (same visits)
+  0.1 — improving
 """
 
-import os
 from datetime import date, timedelta
+import logging
 
-import duckdb
-import pandas as pd
+from graph_db import run_query, run_write
 
-
-CHURN_SQL = """
-WITH this_week AS (
-    SELECT
-        member_id,
-        COUNT(*) as visits_this_week
-    FROM attendance_this
-    GROUP BY member_id
-),
-prior_week AS (
-    SELECT
-        member_id,
-        COUNT(*) as visits_prior_week
-    FROM attendance_prior
-    GROUP BY member_id
-),
-all_members AS (
-    SELECT DISTINCT member_id FROM (
-        SELECT member_id FROM this_week
-        UNION
-        SELECT member_id FROM prior_week
-    )
-)
-SELECT
-    a.member_id,
-    COALESCE(t.visits_this_week, 0) as visits_this_week,
-    COALESCE(p.visits_prior_week, 0) as visits_prior_week,
-    CASE
-        WHEN COALESCE(t.visits_this_week, 0) < COALESCE(p.visits_prior_week, 0) THEN 'declining'
-        WHEN COALESCE(t.visits_this_week, 0) = COALESCE(p.visits_prior_week, 0) THEN 'stable'
-        ELSE 'improving'
-    END as trend,
-    CASE
-        WHEN COALESCE(t.visits_this_week, 0) = 0 AND COALESCE(p.visits_prior_week, 0) = 0 THEN 0.9
-        WHEN COALESCE(t.visits_this_week, 0) = 0 AND COALESCE(p.visits_prior_week, 0) > 0 THEN 0.85
-        WHEN COALESCE(t.visits_this_week, 0) < COALESCE(p.visits_prior_week, 0)
-            THEN ROUND(0.3 + 0.5 * (1.0 - CAST(t.visits_this_week AS DOUBLE) / p.visits_prior_week), 2)
-        WHEN COALESCE(t.visits_this_week, 0) = COALESCE(p.visits_prior_week, 0) THEN 0.2
-        ELSE 0.1
-    END as risk_score
-FROM all_members a
-LEFT JOIN this_week t ON a.member_id = t.member_id
-LEFT JOIN prior_week p ON a.member_id = p.member_id
-ORDER BY risk_score DESC
-"""
+logger = logging.getLogger(__name__)
 
 
-def analyze_churn(
-    week_end_date: date,
-    data_dir: str,
-) -> list[dict]:
-    """Analyze churn risk by comparing this week vs prior week attendance.
+def analyze_churn(week_end_date: date = None) -> list[dict]:
+    """Compute churn risk scores for all members.
 
-    week_end_date: the last day of 'this week' (usually today).
-    Returns list of churn risk dicts.
+    Compares attendance in the 7 days up to week_end_date
+    against the 7 days before that.
+    Creates/updates :ChurnRisk nodes.
+    Returns list of risk dicts ordered by risk_score desc.
     """
+    if week_end_date is None:
+        week_end_date = date.today()
 
-    # This week = last 7 days, prior week = 7 days before that
-    this_week_start = week_end_date - timedelta(days=6)
+    this_week_start  = week_end_date - timedelta(days=6)
     prior_week_start = this_week_start - timedelta(days=7)
-    prior_week_end = this_week_start - timedelta(days=1)
+    prior_week_end   = this_week_start - timedelta(days=1)
 
-    attendance_dir = os.path.join(data_dir, "attendance")
+    results = run_query("""
+        MATCH (m:Member)
+        OPTIONAL MATCH (m)<-[:BY_MEMBER]-(att_this:Attendance)
+          WHERE att_this.date >= $this_start AND att_this.date <= $this_end
+        OPTIONAL MATCH (m)<-[:BY_MEMBER]-(att_prior:Attendance)
+          WHERE att_prior.date >= $prior_start AND att_prior.date <= $prior_end
+        WITH m,
+             count(DISTINCT att_this)  AS visits_this_week,
+             count(DISTINCT att_prior) AS visits_prior_week
+        WITH m, visits_this_week, visits_prior_week,
+             CASE
+               WHEN visits_this_week < visits_prior_week THEN 'declining'
+               WHEN visits_this_week = visits_prior_week THEN 'stable'
+               ELSE                                           'improving'
+             END AS trend,
+             CASE
+               WHEN visits_this_week = 0 AND visits_prior_week = 0 THEN 0.9
+               WHEN visits_this_week = 0 AND visits_prior_week > 0 THEN 0.85
+               WHEN visits_this_week < visits_prior_week
+                 THEN round(0.3 + 0.5 * (1.0 - toFloat(visits_this_week) / visits_prior_week), 2)
+               WHEN visits_this_week = visits_prior_week           THEN 0.2
+               ELSE                                                     0.1
+             END AS risk_score
+        // Persist :ChurnRisk node
+        MERGE (cr:ChurnRisk {member_id: m.member_id, week_ending: $week_end})
+        SET cr.visits_this_week  = visits_this_week,
+            cr.visits_prior_week = visits_prior_week,
+            cr.trend             = trend,
+            cr.risk_score        = risk_score,
+            cr.analyzed_at       = datetime()
+        MERGE (cr)-[:FOR_MEMBER]->(m)
+        RETURN
+            m.member_id      AS member_id,
+            m.name           AS name,
+            m.plan_type      AS plan_type,
+            visits_this_week,
+            visits_prior_week,
+            trend,
+            risk_score
+        ORDER BY risk_score DESC
+    """, {
+        "this_start":  str(this_week_start),
+        "this_end":    str(week_end_date),
+        "prior_start": str(prior_week_start),
+        "prior_end":   str(prior_week_end),
+        "week_end":    str(week_end_date),
+    })
 
-    # Collect attendance parquet files for each period
-    this_week_files = []
-    prior_week_files = []
-
-    for d in range(7):
-        tw_date = this_week_start + timedelta(days=d)
-        tw_path = os.path.join(attendance_dir, f"{tw_date}.parquet")
-        if os.path.exists(tw_path):
-            this_week_files.append(tw_path)
-
-        pw_date = prior_week_start + timedelta(days=d)
-        pw_path = os.path.join(attendance_dir, f"{pw_date}.parquet")
-        if os.path.exists(pw_path):
-            prior_week_files.append(pw_path)
-
-    con = duckdb.connect()
-
-    # Create views from available parquet files (or empty tables if none)
-    if this_week_files:
-        files_str = ", ".join(f"'{f}'" for f in this_week_files)
-        con.execute(f"CREATE VIEW attendance_this AS SELECT * FROM read_parquet([{files_str}])")
-    else:
-        con.execute("CREATE VIEW attendance_this AS SELECT '' as member_id, '' as date, '' as check_in_time, '' as class_type WHERE false")
-
-    if prior_week_files:
-        files_str = ", ".join(f"'{f}'" for f in prior_week_files)
-        con.execute(f"CREATE VIEW attendance_prior AS SELECT * FROM read_parquet([{files_str}])")
-    else:
-        con.execute("CREATE VIEW attendance_prior AS SELECT '' as member_id, '' as date, '' as check_in_time, '' as class_type WHERE false")
-
-    results = con.execute(CHURN_SQL).fetchdf()
-    results["week_ending"] = str(week_end_date)
-
-    # Write results to parquet
-    results_dir = os.path.join(data_dir, "churn_risk")
-    os.makedirs(results_dir, exist_ok=True)
-    results_path = os.path.join(results_dir, f"{week_end_date}.parquet")
-    results.to_parquet(results_path, index=False)
-
-    con.close()
-
-    return results.to_dict(orient="records")
+    high_risk = sum(1 for r in results if r["risk_score"] >= 0.7)
+    logger.info(f"Churn analysis {week_end_date}: {len(results)} members, "
+                f"{high_risk} high-risk (>= 0.7)")
+    return results

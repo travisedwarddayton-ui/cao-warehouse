@@ -1,0 +1,161 @@
+{
+  "id": "U2L4VILcp8lkiFx9",
+  "name": "neo4j-entity-refresh",
+  "active": 0,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 6 * * *"
+            }
+          ]
+        }
+      },
+      "name": "Daily 6am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "c496fc95-dbad-44b6-a862-078bdf5bfb5c"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/neo4j/refresh",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "name": "Refresh All Entities",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        250,
+        300
+      ],
+      "id": "dc2042ae-e712-4b5d-996d-5e78e5ad2b43"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/neo4j/cross-lob-edges",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "name": "Wire Cross-LOB Edges",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        300
+      ],
+      "id": "c5e38272-9ce6-4bd1-ad8d-61bae987ef06"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://engine:8100/neo4j/stats",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "name": "Get Graph Stats",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        750,
+        300
+      ],
+      "id": "89156fc4-9f89-4e54-9f22-139c6a2657c5"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "stats-log",
+              "name": "refresh_summary",
+              "value": "=Neo4j refresh complete. Nodes: {{ $json.node_count || 0 }}, Edges: {{ $json.edge_count || 0 }}, Cross-LOB: {{ $json.cross_lob_count || 0 }}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "name": "Log Stats",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1000,
+        300
+      ],
+      "id": "fe764055-73aa-43de-a5f2-9d565e8e5c24"
+    }
+  ],
+  "connections": {
+    "Daily 6am": {
+      "main": [
+        [
+          {
+            "node": "Refresh All Entities",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refresh All Entities": {
+      "main": [
+        [
+          {
+            "node": "Wire Cross-LOB Edges",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wire Cross-LOB Edges": {
+      "main": [
+        [
+          {
+            "node": "Get Graph Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Graph Stats": {
+      "main": [
+        [
+          {
+            "node": "Log Stats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": null,
+  "versionId": "63da7d69-9406-4317-960c-191242a57fd3",
+  "triggerCount": 0,
+  "meta": null,
+  "parentFolderId": null,
+  "createdAt": "2026-03-17 21:06:23.800",
+  "updatedAt": "2026-03-17 21:06:23.800",
+  "isArchived": 0,
+  "versionCounter": 1,
+  "description": null,
+  "activeVersionId": null
+}

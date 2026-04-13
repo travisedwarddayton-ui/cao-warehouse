@@ -1,0 +1,195 @@
+{
+  "id": "AczYXz8F33JUkuJI",
+  "name": "Sportsbook ATH Movil Deposit Automation",
+  "active": 0,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/5 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron-trigger",
+      "name": "Every 5 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/sportsbook/extract",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "extract-deposits",
+      "name": "Extract Deposits + Players",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/sportsbook/validate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "validate-deposits",
+      "name": "Validate & Credit",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "flagged-check",
+              "leftValue": "={{ $json.flagged }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-flagged",
+      "name": "Any Flagged?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_EMAIL_FROM }}",
+        "toEmail": "={{ $env.ALERT_EMAIL_TO }}",
+        "subject": "=Sportsbook Alert - {{ $json.flagged }} deposits flagged ({{ $json.target_date }})",
+        "emailType": "text",
+        "message": "=Deposit validation completed for {{ $json.target_date }}.\n\nTotal deposits: {{ $json.total_deposits }}\nAuto-credited: {{ $json.auto_credited }} (${{ $json.auto_credited_amount }})\nFlagged for review: {{ $json.flagged }} (${{ $json.flagged_amount }})\n\nFlagged deposits require manual verification \u2014 phone number did not match any player account.\n\nDetails:\n{{ JSON.stringify($json.results.filter(r => r.decision !== 'auto_credit'), null, 2) }}"
+      },
+      "id": "alert-flagged",
+      "name": "Alert - Flagged Deposits",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        880,
+        -100
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "all-clear",
+      "name": "All Auto-Credited",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        880,
+        100
+      ]
+    }
+  ],
+  "connections": {
+    "Every 5 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Extract Deposits + Players",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Deposits + Players": {
+      "main": [
+        [
+          {
+            "node": "Validate & Credit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Credit": {
+      "main": [
+        [
+          {
+            "node": "Any Flagged?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Flagged?": {
+      "main": [
+        [
+          {
+            "node": "Alert - Flagged Deposits",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "All Auto-Credited",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": null,
+  "versionId": "4da49ad7-0fe8-45bb-9de8-f25eb2fcc0d7",
+  "triggerCount": 0,
+  "meta": null,
+  "parentFolderId": null,
+  "createdAt": "2026-03-17 21:06:23.797",
+  "updatedAt": "2026-03-17 21:06:23.797",
+  "isArchived": 0,
+  "versionCounter": 1,
+  "description": null,
+  "activeVersionId": null
+}

@@ -8,3 +8,4 @@ data/**/*.duckdb.wal
 .venv/
 *.egg-info/
 duckdb-ui.Dockerfile
+._*

@@ -1,0 +1,192 @@
+{
+  "id": "iwCkESdVJL3lUrCv",
+  "name": "email-briefing",
+  "active": 0,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 7 * * *"
+            }
+          ]
+        }
+      },
+      "name": "Daily 7am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "0726ba0f-f363-42c1-af0b-418e861b199e"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/classify",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "name": "Classify Today",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        250,
+        300
+      ],
+      "id": "75dd41e0-8cf6-4ae1-bbf8-ffec424f4384"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=http://engine:8100/email/briefing/{{ $now.format('yyyy-MM-dd') }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "name": "Get Briefing",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        300
+      ],
+      "id": "d61577c8-e74f-430e-a92c-9569312a232b"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/neo4j/refresh",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "name": "Refresh Neo4j Entities",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        750,
+        300
+      ],
+      "id": "d01b7927-8e48-4096-b2a6-dee1764f4623"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/briefing/narrate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Get Briefing').item.json) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "name": "LLM Narrate Briefing",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1000,
+        300
+      ],
+      "id": "db36ba48-86ca-4a62-90a0-fc70212e6989"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "briefing-out",
+              "name": "briefing_text",
+              "value": "={{ $json.narration || $json.briefing || 'Briefing generation failed' }}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "name": "Format for WhatsApp",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1250,
+        300
+      ],
+      "id": "a118f7ae-16b4-4bef-8921-f51402ba3175"
+    }
+  ],
+  "connections": {
+    "Daily 7am": {
+      "main": [
+        [
+          {
+            "node": "Classify Today",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Today": {
+      "main": [
+        [
+          {
+            "node": "Get Briefing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Briefing": {
+      "main": [
+        [
+          {
+            "node": "Refresh Neo4j Entities",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refresh Neo4j Entities": {
+      "main": [
+        [
+          {
+            "node": "LLM Narrate Briefing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Narrate Briefing": {
+      "main": [
+        [
+          {
+            "node": "Format for WhatsApp",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": null,
+  "versionId": "38aca1d5-7ec9-4015-b376-4f954df0906a",
+  "triggerCount": 0,
+  "meta": null,
+  "parentFolderId": null,
+  "createdAt": "2026-03-17 20:06:21.325",
+  "updatedAt": "2026-03-17 20:06:21.325",
+  "isArchived": 0,
+  "versionCounter": 1,
+  "description": null,
+  "activeVersionId": null
+}

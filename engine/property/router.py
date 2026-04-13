@@ -63,16 +63,16 @@ def health():
 def extract(req: ExtractRequest):
     target = req.target_date or date.today()
 
-    property_count = extract_properties(target, DATA_DIR)
-    tenant_count = extract_tenants(target, DATA_DIR)
-    payment_count = extract_rent_payments(target, DATA_DIR)
+    property_count = extract_properties(target)
+    tenant_count   = extract_tenants(target)
+    payment_count  = extract_rent_payments(target)
 
     return {
-        "lob": "property",
-        "target_date": str(target),
+        "lob":          "property",
+        "target_date":  str(target),
         "extracted": {
-            "properties": property_count,
-            "tenants": tenant_count,
+            "properties":    property_count,
+            "tenants":       tenant_count,
             "rent_payments": payment_count,
         },
     }
@@ -81,13 +81,13 @@ def extract(req: ExtractRequest):
 @router.post("/check-payments", response_model=CheckPaymentsResponse)
 def check_payments(req: CheckPaymentsRequest):
     target = req.target_date or date.today()
+    month  = target.strftime("%Y-%m")
 
-    results = check_rent_payments(target, DATA_DIR)
-
-    reminders = [r for r in results if r["alert_type"] == "reminder"]
-    notify_team = [r for r in results if r["alert_type"] == "notify_team"]
-    three_day = [r for r in results if r["alert_type"] == "3_day_notice"]
-    evictions = [r for r in results if r["alert_type"] == "eviction"]
+    results      = check_rent_payments(month)
+    reminders    = [r for r in results if r["alert_type"] == "reminder"]
+    notify_team  = [r for r in results if r["alert_type"] == "notify_team"]
+    three_day    = [r for r in results if r["alert_type"] == "3_day_notice"]
+    evictions    = [r for r in results if r["alert_type"] == "eviction"]
 
     return CheckPaymentsResponse(
         target_date=str(target),
@@ -103,19 +103,23 @@ def check_payments(req: CheckPaymentsRequest):
 
 @router.get("/results/{target_date}")
 def get_results(target_date: date):
-    import duckdb
+    """Get rent payment alerts for a month from Neo4j."""
+    from graph_db import run_query
 
-    results_path = os.path.join(DATA_DIR, "payment_alerts", f"{target_date}.parquet")
-    if not os.path.exists(results_path):
-        raise HTTPException(status_code=404, detail=f"No results for {target_date}")
+    month = target_date.strftime("%Y-%m")
 
-    con = duckdb.connect()
-    df = con.execute(f"SELECT * FROM '{results_path}'").fetchdf()
-    con.close()
+    records = run_query("""
+        MATCH (a:Alert {month: $month})-[:FOR_TENANT]->(t:Tenant)-[:LEASES]->(p:Property)
+        RETURN t.tenant_id AS tenant_id, p.property_id AS property_id,
+               a.month AS month, a.balance_owed AS balance_owed,
+               a.days_late AS days_late, a.alert_type AS alert_type,
+               a.channel AS channel, t.name AS tenant_name,
+               t.phone AS tenant_phone, t.email AS tenant_email,
+               p.address AS address, p.unit_number AS unit_number, p.owner AS owner
+        ORDER BY a.days_late DESC
+    """, {"month": month})
 
-    records = df.to_dict(orient="records")
-    for r in records:
-        for k, v in r.items():
-            if isinstance(v, float) and (v != v):  # NaN check
-                r[k] = None
+    if not records:
+        raise HTTPException(status_code=404, detail=f"No alerts for {month}")
+
     return records

@@ -1,0 +1,83 @@
+{
+  "id": "1003",
+  "name": "MRV Campaign Monitor",
+  "active": 0,
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "trigger",
+      "name": "Start Monitor",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "command": "cd /Users/travisdayton/code/claud && python mrv_steps.py monitor"
+      },
+      "id": "monitor",
+      "name": "Pull SmartLead Metrics",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        300,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const result = JSON.parse($input.first().json.stdout);\nconst campaigns = result.campaigns || {};\nconst items = [];\nfor (const [cid, m] of Object.entries(campaigns)) {\n  items.push({ json: { campaign_id: cid, ...m } });\n}\nitems.push({ json: { campaign_id: 'TOTAL', ...result.totals } });\nreturn items;"
+      },
+      "id": "parse-monitor",
+      "name": "Campaign Metrics",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Start Monitor": {
+      "main": [
+        [
+          {
+            "node": "Pull SmartLead Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pull SmartLead Metrics": {
+      "main": [
+        [
+          {
+            "node": "Campaign Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": null,
+  "versionId": "e57bc5ce-6b98-4bb2-9792-7e8956066b78",
+  "triggerCount": 0,
+  "meta": null,
+  "parentFolderId": null,
+  "createdAt": "2026-04-04 15:25:05.665",
+  "updatedAt": "2026-04-04 15:25:05.665",
+  "isArchived": 0,
+  "versionCounter": 1,
+  "description": null,
+  "activeVersionId": null
+}

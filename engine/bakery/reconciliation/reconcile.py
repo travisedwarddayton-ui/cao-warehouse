@@ -1,103 +1,87 @@
-"""DuckDB-based bakery reconciliation.
+"""Bakery reconciliation — pure Cypher, no DuckDB.
 
-All data lives in parquet. Reconciliation is pure SQL over parquet files.
+Reads :PosRecord and :R365Record nodes from Neo4j,
+computes POS-vs-R365 delta, creates :Reconciliation nodes.
 
-Task 1: POS vs R365 — compare POS net sales parquet against R365 import parquet.
-Task 2: Uber Eats journal entries — read Uber parquet, calculate net, write journal entries.
+Also computes :JournalEntry nodes for Uber Eats settlements.
 """
 
-import os
 from datetime import date
+import logging
 
-import duckdb
-import pandas as pd
+from graph_db import run_query, run_write_batch
 
-
-POS_R365_SQL = """
-SELECT
-    p.store_id,
-    p.date as target_date,
-    p.gross_sales as pos_net_sales,
-    r.imported_net_sales as r365_imported,
-    ROUND(p.gross_sales - r.imported_net_sales, 2) as delta,
-    CASE
-        WHEN ABS(p.gross_sales - r.imported_net_sales) <= {threshold}
-        THEN 'approved'
-        ELSE 'flagged'
-    END as status
-FROM pos_sales p
-JOIN r365_imports r ON p.store_id = r.store_id
-ORDER BY p.store_id
-"""
-
-UBER_JOURNAL_SQL = """
-SELECT
-    u.store_id,
-    u.date as target_date,
-    u.gross as uber_gross,
-    u.commission,
-    u.ads,
-    u.marketing,
-    u.net as uber_net,
-    u.gross as debit_uber_receivable,
-    u.commission as credit_commission_expense,
-    u.ads as credit_ads_expense,
-    u.marketing as credit_marketing_expense,
-    u.net as credit_cash
-FROM uber_transactions u
-ORDER BY u.store_id
-"""
+logger = logging.getLogger(__name__)
 
 
-def reconcile_pos_r365(
-    target_date: date,
-    data_dir: str,
-    threshold: float = 0.0,
-) -> list[dict]:
-    """Read POS + R365 parquet files, compare in DuckDB, write results to parquet."""
+def reconcile_pos_r365(target_date: date, threshold: float = 0.0) -> list[dict]:
+    """Compare POS gross sales vs R365 imported net sales for every store on target_date.
 
-    pos_path = os.path.join(data_dir, "pos", f"{target_date}.parquet")
-    r365_path = os.path.join(data_dir, "r365", f"{target_date}.parquet")
+    Creates :Reconciliation nodes with status='approved' or 'flagged'.
+    Returns list of result dicts.
+    """
+    results = run_query("""
+        MATCH (p:PosRecord {date: $date})-[:FOR_STORE]->(s:Store)
+        MATCH (r:R365Record {date: $date})-[:FOR_STORE]->(s)
+        WITH s, p, r,
+             round(p.gross_sales - r.imported_net_sales, 2) AS delta
+        MERGE (rec:Reconciliation {store_id: s.store_id, date: $date})
+        SET rec.pos_net_sales   = p.gross_sales,
+            rec.r365_imported   = r.imported_net_sales,
+            rec.delta           = delta,
+            rec.threshold       = $threshold,
+            rec.status          = CASE WHEN abs(delta) <= $threshold THEN 'approved' ELSE 'flagged' END,
+            rec.reconciled_at   = datetime()
+        MERGE (rec)-[:FOR_STORE]->(s)
+        RETURN
+            s.store_id          AS store_id,
+            $date               AS target_date,
+            p.gross_sales       AS pos_net_sales,
+            r.imported_net_sales AS r365_imported,
+            delta,
+            rec.status          AS status
+        ORDER BY s.store_id
+    """, {"date": str(target_date), "threshold": threshold})
 
-    if not os.path.exists(pos_path):
-        raise FileNotFoundError(f"POS data not found for {target_date}")
-    if not os.path.exists(r365_path):
-        raise FileNotFoundError(f"R365 data not found for {target_date}")
-
-    con = duckdb.connect()
-    con.execute(f"CREATE VIEW pos_sales AS SELECT * FROM '{pos_path}'")
-    con.execute(f"CREATE VIEW r365_imports AS SELECT * FROM '{r365_path}'")
-
-    sql = POS_R365_SQL.format(threshold=threshold)
-    results = con.execute(sql).fetchdf()
-
-    out_dir = os.path.join(data_dir, "pos_r365_reconciliation")
-    os.makedirs(out_dir, exist_ok=True)
-    results.to_parquet(os.path.join(out_dir, f"{target_date}.parquet"), index=False)
-
-    con.close()
-    return results.to_dict(orient="records")
+    logger.info(f"Reconciled {len(results)} stores for {target_date}: "
+                f"{sum(1 for r in results if r['status']=='approved')} approved, "
+                f"{sum(1 for r in results if r['status']=='flagged')} flagged")
+    return results
 
 
-def generate_uber_journal_entries(
-    target_date: date,
-    data_dir: str,
-) -> list[dict]:
-    """Read Uber parquet, calculate net, write journal entries to parquet."""
+def generate_uber_journal_entries(target_date: date) -> list[dict]:
+    """Compute Uber Eats journal entries from :UberRecord nodes.
 
-    uber_path = os.path.join(data_dir, "uber", f"{target_date}.parquet")
+    Creates :JournalEntry nodes. Returns list of entry dicts.
+    """
+    results = run_query("""
+        MATCH (u:UberRecord {date: $date})-[:FOR_STORE]->(s:Store)
+        MERGE (je:JournalEntry {store_id: s.store_id, date: $date})
+        SET je.uber_gross                  = u.gross,
+            je.commission                  = u.commission,
+            je.ads                         = u.ads,
+            je.marketing                   = u.marketing,
+            je.uber_net                    = u.net,
+            je.debit_uber_receivable       = u.gross,
+            je.credit_commission_expense   = u.commission,
+            je.credit_ads_expense          = u.ads,
+            je.credit_marketing_expense    = u.marketing,
+            je.credit_cash                 = u.net,
+            je.generated_at                = datetime()
+        MERGE (je)-[:FOR_STORE]->(s)
+        RETURN
+            s.store_id                     AS store_id,
+            $date                          AS target_date,
+            u.gross                        AS uber_gross,
+            u.commission, u.ads, u.marketing,
+            u.net                          AS uber_net,
+            u.gross                        AS debit_uber_receivable,
+            u.commission                   AS credit_commission_expense,
+            u.ads                          AS credit_ads_expense,
+            u.marketing                    AS credit_marketing_expense,
+            u.net                          AS credit_cash
+        ORDER BY s.store_id
+    """, {"date": str(target_date)})
 
-    if not os.path.exists(uber_path):
-        raise FileNotFoundError(f"Uber Eats data not found for {target_date}")
-
-    con = duckdb.connect()
-    con.execute(f"CREATE VIEW uber_transactions AS SELECT * FROM '{uber_path}'")
-
-    results = con.execute(UBER_JOURNAL_SQL).fetchdf()
-
-    out_dir = os.path.join(data_dir, "uber_journal_entries")
-    os.makedirs(out_dir, exist_ok=True)
-    results.to_parquet(os.path.join(out_dir, f"{target_date}.parquet"), index=False)
-
-    con.close()
-    return results.to_dict(orient="records")
+    logger.info(f"Generated {len(results)} Uber journal entries for {target_date}")
+    return results

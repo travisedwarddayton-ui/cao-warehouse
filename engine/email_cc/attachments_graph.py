@@ -7,10 +7,9 @@ Each attachment becomes a Neo4j node with child Chunk nodes:
     -[:NEXT_CHUNK]-> (reading order chain)
     -[:ABOUT]->(:Store), (:Tenant), etc. (entity extraction per chunk)
 
-Storage split:
+Storage:
   - Raw file bytes: Docker volume (/app/data/email/attachments/)
-  - Metadata: DuckDB email.attachments (source of truth)
-  - Chunks + embeddings: Neo4j (searchable intelligence)
+  - Metadata + chunks + embeddings: Neo4j (single source of truth)
 
 Chunking strategy:
   - 500 tokens per chunk, 100 token overlap

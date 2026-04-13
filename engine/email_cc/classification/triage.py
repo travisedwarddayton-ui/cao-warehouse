@@ -1,213 +1,210 @@
-"""Email Triage Classification — scores urgency and generates daily briefing.
+"""Email Triage — urgency scoring and daily briefing via Cypher.
 
-Uses DuckDB in-memory to query parquet files and classify emails by:
-- Business line (already tagged during extraction)
-- Urgency score (1-10) based on keywords and patterns
-- Action required (boolean)
-- Top 10 daily briefing
+Scores all :Email nodes using keyword pattern matching in Cypher CASE WHEN,
+then writes urgency_score and action_required back to each node.
+No DuckDB, no parquet, no SQL.
 
-Rules (from Carlos):
-- Anything with "past due", "complaint", "emergency", "broken", "flagged" = high urgency
-- Financial docs (invoices, P&L, revenue reports) = medium-high urgency
-- Compliance / legal / inspection = high urgency
-- Marketing / social media / proposals = lower urgency
-- Primary account (carlos@devarona.com) emails get +1 urgency boost
+Urgency rules (from Carlos):
+  High (8-9):   past due, overdue, emergency, urgent, broken, flagged,
+                complaint, inspection, compliance, leak, suspended, cancelled,
+                legal, lawsuit, deadline, expiring, critical, immediately, asap
+  Medium (6-7): invoice, payment, revenue, p&l, budget, renewal, quote,
+                bid, estimate, schedule, approval, confirm, review, report
+  Low (3-4):    proposal, marketing, social media, promo, partnership,
+                inquiry, idea, suggestion, newsletter, update, fyi
+  Default (5):  everything else
+  Executive boost: carlos@devarona.com emails get +1
 """
 
-import os
 import json
+import logging
+import os
 from datetime import date
 
-import duckdb
-import pandas as pd
+import anthropic
 
+from graph_db import run_query, run_write
 
-URGENCY_KEYWORDS_HIGH = [
+logger = logging.getLogger(__name__)
+
+# ── Keyword lists ─────────────────────────────────────────────────────────────
+
+HIGH_KEYWORDS = [
     "past due", "overdue", "emergency", "urgent", "broken",
     "flagged", "complaint", "inspection", "compliance", "leak",
     "suspended", "cancelled", "legal", "lawsuit", "deadline",
     "expiring", "critical", "immediately", "asap",
 ]
-
-URGENCY_KEYWORDS_MEDIUM = [
+MEDIUM_KEYWORDS = [
     "invoice", "payment", "revenue", "p&l", "budget",
     "renewal", "quote", "bid", "estimate", "schedule",
     "approval", "confirm", "review", "report",
 ]
-
-URGENCY_KEYWORDS_LOW = [
+LOW_KEYWORDS = [
     "proposal", "marketing", "social media", "promo",
     "partnership", "inquiry", "idea", "suggestion",
     "newsletter", "update", "fyi",
 ]
+EXEC_ACCOUNT = "carlos@devarona.com"
 
 
-CLASSIFICATION_SQL = """
-SELECT
-    e.email_id,
-    e.account,
-    e.sender,
-    e.subject,
-    e.body_preview,
-    e.date,
-    e.business_line,
-    e.status,
-    -- Urgency scoring
-    CASE
-        WHEN {high_condition} THEN
-            CASE WHEN e.account = 'carlos@devarona.com' THEN 9 ELSE 8 END
-        WHEN {medium_condition} THEN
-            CASE WHEN e.account = 'carlos@devarona.com' THEN 7 ELSE 6 END
-        WHEN {low_condition} THEN
-            CASE WHEN e.account = 'carlos@devarona.com' THEN 4 ELSE 3 END
-        ELSE
-            CASE WHEN e.account = 'carlos@devarona.com' THEN 6 ELSE 5 END
-    END as urgency_score,
-    -- Action required
-    CASE
-        WHEN {high_condition} THEN true
-        WHEN {medium_condition} THEN true
-        ELSE false
-    END as action_required
-FROM emails e
-ORDER BY urgency_score DESC, e.date DESC
-"""
-
-BRIEFING_SQL = """
-SELECT *
-FROM classified
-WHERE action_required = true
-ORDER BY urgency_score DESC, date DESC
-LIMIT 10
-"""
-
-SUMMARY_SQL = """
-SELECT
-    business_line,
-    COUNT(*) as total,
-    AVG(urgency_score) as avg_urgency,
-    SUM(CASE WHEN action_required THEN 1 ELSE 0 END) as needs_action
-FROM classified
-GROUP BY business_line
-ORDER BY avg_urgency DESC
-"""
-
-URGENCY_DIST_SQL = """
-SELECT
-    CASE
-        WHEN urgency_score >= 8 THEN 'critical'
-        WHEN urgency_score >= 6 THEN 'high'
-        WHEN urgency_score >= 4 THEN 'medium'
-        ELSE 'low'
-    END as urgency_level,
-    COUNT(*) as count
-FROM classified
-GROUP BY urgency_level
-ORDER BY
-    CASE urgency_level
-        WHEN 'critical' THEN 1
-        WHEN 'high' THEN 2
-        WHEN 'medium' THEN 3
-        ELSE 4
-    END
-"""
+def _contains_any(field: str, keywords: list[str]) -> str:
+    """Build Cypher CONTAINS conditions for a list of keywords on a node property."""
+    parts = [f"toLower({field}) CONTAINS '{kw}'" for kw in keywords]
+    return "(" + " OR ".join(parts) + ")"
 
 
-def _build_like_condition(keywords: list[str], columns: list[str] = None) -> str:
-    """Build a SQL LIKE condition for keyword matching."""
-    if columns is None:
-        columns = ["LOWER(e.subject)", "LOWER(e.body_preview)"]
-    conditions = []
-    for kw in keywords:
-        for col in columns:
-            conditions.append(f"{col} LIKE '%{kw}%'")
-    return "(" + " OR ".join(conditions) + ")"
+def classify_emails() -> dict:
+    """Score all unclassified :Email nodes and write urgency_score + action_required.
 
+    Returns summary stats.
+    """
+    high   = _contains_any("e.subject", HIGH_KEYWORDS)   + " OR " + _contains_any("e.body_preview", HIGH_KEYWORDS)
+    medium = _contains_any("e.subject", MEDIUM_KEYWORDS) + " OR " + _contains_any("e.body_preview", MEDIUM_KEYWORDS)
+    low    = _contains_any("e.subject", LOW_KEYWORDS)    + " OR " + _contains_any("e.body_preview", LOW_KEYWORDS)
 
-def classify_emails(target_date: date, data_dir: str) -> dict:
-    """Classify emails by urgency and action required. Returns summary dict."""
-
-    emails_path = os.path.join(data_dir, "emails", f"{target_date}.parquet")
-    if not os.path.exists(emails_path):
-        raise FileNotFoundError(f"No email data for {target_date}")
-
-    high_cond = _build_like_condition(URGENCY_KEYWORDS_HIGH)
-    medium_cond = _build_like_condition(URGENCY_KEYWORDS_MEDIUM)
-    low_cond = _build_like_condition(URGENCY_KEYWORDS_LOW)
-
-    sql = CLASSIFICATION_SQL.format(
-        high_condition=high_cond,
-        medium_condition=medium_cond,
-        low_condition=low_cond,
-    )
-
-    con = duckdb.connect()
-    con.execute(f"CREATE VIEW emails AS SELECT * FROM '{emails_path}'")
-
-    classified = con.execute(sql).fetchdf()
-
-    # Write classified results to parquet
-    out_dir = os.path.join(data_dir, "classified")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f"{target_date}.parquet")
-    classified.to_parquet(out_path, index=False)
-
-    # Generate summary stats
-    con.execute(f"CREATE VIEW classified AS SELECT * FROM '{out_path}'")
-
-    urgency_dist = con.execute(URGENCY_DIST_SQL).fetchdf()
-    biz_summary = con.execute(SUMMARY_SQL).fetchdf()
-
-    con.close()
-
-    return {
-        "total": len(classified),
-        "by_urgency": urgency_dist.to_dict(orient="records"),
-        "by_business_line": biz_summary.to_dict(orient="records"),
-        "action_required_count": int(classified["action_required"].sum()),
-    }
-
-
-def generate_briefing(target_date: date, data_dir: str) -> dict:
-    """Generate the Top 10 daily briefing. Returns briefing dict."""
-
-    classified_path = os.path.join(data_dir, "classified", f"{target_date}.parquet")
-    if not os.path.exists(classified_path):
-        raise FileNotFoundError(f"No classified data for {target_date}. Run /classify first.")
-
-    con = duckdb.connect()
-    con.execute(f"CREATE VIEW classified AS SELECT * FROM '{classified_path}'")
-
-    # Top 10 items
-    top_items = con.execute(BRIEFING_SQL).fetchdf()
+    run_write(f"""
+        MATCH (e:Email)
+        WHERE e.urgency_score IS NULL OR e.urgency_score = 0
+        WITH e,
+          CASE
+            WHEN {high}   THEN CASE WHEN e.account = '{EXEC_ACCOUNT}' THEN 9 ELSE 8 END
+            WHEN {medium} THEN CASE WHEN e.account = '{EXEC_ACCOUNT}' THEN 7 ELSE 6 END
+            WHEN {low}    THEN CASE WHEN e.account = '{EXEC_ACCOUNT}' THEN 4 ELSE 3 END
+            ELSE               CASE WHEN e.account = '{EXEC_ACCOUNT}' THEN 6 ELSE 5 END
+          END AS score
+        SET e.urgency_score   = score,
+            e.action_required = (score >= 6),
+            e.status          = coalesce(e.status, 'unresolved')
+    """)
 
     # Summary stats
-    total_df = con.execute("SELECT COUNT(*) as total FROM classified").fetchdf()
-    total_unread = int(total_df["total"].iloc[0])
+    stats = run_query("""
+        MATCH (e:Email)
+        WHERE e.urgency_score IS NOT NULL
+        RETURN
+            e.business_line AS business_line,
+            count(*) AS total,
+            avg(e.urgency_score) AS avg_urgency,
+            sum(CASE WHEN e.action_required THEN 1 ELSE 0 END) AS needs_action
+        ORDER BY avg_urgency DESC
+    """)
 
-    biz_summary = con.execute(SUMMARY_SQL).fetchdf()
-    urgency_dist = con.execute(URGENCY_DIST_SQL).fetchdf()
+    urgency_dist = run_query("""
+        MATCH (e:Email)
+        WHERE e.urgency_score IS NOT NULL
+        WITH
+          CASE
+            WHEN e.urgency_score >= 8 THEN 'critical'
+            WHEN e.urgency_score >= 6 THEN 'high'
+            WHEN e.urgency_score >= 4 THEN 'medium'
+            ELSE 'low'
+          END AS urgency_level,
+          count(*) AS count
+        RETURN urgency_level, count
+        ORDER BY
+          CASE urgency_level
+            WHEN 'critical' THEN 1 WHEN 'high' THEN 2
+            WHEN 'medium'   THEN 3 ELSE 4
+          END
+    """)
 
-    con.close()
+    total_action = run_query("""
+        MATCH (e:Email) WHERE e.action_required = true RETURN count(*) AS n
+    """)
 
-    # Build briefing
-    briefing = {
-        "date": str(target_date),
-        "total_unread": total_unread,
-        "by_business_line": biz_summary.to_dict(orient="records"),
-        "by_urgency": urgency_dist.to_dict(orient="records"),
-        "top_items": top_items.to_dict(orient="records"),
+    return {
+        "by_business_line": stats,
+        "by_urgency": urgency_dist,
+        "action_required_count": total_action[0]["n"] if total_action else 0,
     }
 
-    # Write briefing to parquet (top items only for DuckDB UI)
-    briefing_dir = os.path.join(data_dir, "briefings")
-    os.makedirs(briefing_dir, exist_ok=True)
-    briefing_path = os.path.join(briefing_dir, f"{target_date}.parquet")
-    top_items.to_parquet(briefing_path, index=False)
 
-    # Also write full briefing as JSON for N8N consumption
-    json_path = os.path.join(briefing_dir, f"{target_date}.json")
-    with open(json_path, "w") as f:
-        json.dump(briefing, f, indent=2, default=str)
+def generate_briefing(target_date: date = None) -> dict:
+    """Generate daily top-10 briefing from :Email nodes. Optionally narrate with LLM."""
+
+    date_str = str(target_date) if target_date else None
+
+    date_filter = f"AND toString(e.date) STARTS WITH '{date_str}'" if date_str else ""
+
+    top_items = run_query(f"""
+        MATCH (e:Email)
+        WHERE e.action_required = true {date_filter}
+        OPTIONAL MATCH (e)-[:IN_COMMUNITY]->(c:Community)
+        RETURN
+            e.email_id        AS email_id,
+            e.subject         AS subject,
+            e.sender          AS sender,
+            e.date            AS date,
+            e.business_line   AS business_line,
+            e.urgency_score   AS urgency_score,
+            e.body_preview    AS body_preview,
+            c.name            AS community
+        ORDER BY e.urgency_score DESC, e.date DESC
+        LIMIT 10
+    """)
+
+    totals = run_query("""
+        MATCH (e:Email) RETURN count(*) AS total_unread
+    """)
+
+    biz_summary = run_query("""
+        MATCH (e:Email)
+        WHERE e.urgency_score IS NOT NULL
+        RETURN
+            e.business_line AS business_line,
+            count(*) AS total,
+            avg(e.urgency_score) AS avg_urgency,
+            sum(CASE WHEN e.action_required THEN 1 ELSE 0 END) AS needs_action
+        ORDER BY avg_urgency DESC
+    """)
+
+    urgency_dist = run_query("""
+        MATCH (e:Email)
+        WHERE e.urgency_score IS NOT NULL
+        WITH CASE
+               WHEN e.urgency_score >= 8 THEN 'critical'
+               WHEN e.urgency_score >= 6 THEN 'high'
+               WHEN e.urgency_score >= 4 THEN 'medium'
+               ELSE 'low' END AS urgency_level, count(*) AS count
+        RETURN urgency_level, count
+    """)
+
+    briefing = {
+        "date":              str(target_date or "today"),
+        "total_unread":      totals[0]["total_unread"] if totals else 0,
+        "by_business_line":  biz_summary,
+        "by_urgency":        urgency_dist,
+        "top_items":         top_items,
+    }
+
+    # Optionally narrate with Ollama
+    if top_items:
+        briefing["narrative"] = _narrate(top_items)
 
     return briefing
+
+
+def _narrate(top_items: list[dict]) -> str:
+    """Ask Ollama to narrate the daily briefing in plain English."""
+    summary = "\n".join(
+        f"- [{i['business_line']}] urgency {i['urgency_score']}: {i['subject']} (from {i['sender']})"
+        for i in top_items
+    )
+    prompt = (
+        "You are a business operations assistant for Carlos de Varona. "
+        "Give a concise daily briefing (3-5 sentences) based on these top email action items:\n\n"
+        f"{summary}\n\n"
+        "Focus on what needs immediate attention and why."
+    )
+    try:
+        client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY", ""))
+        msg = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=512,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return msg.content[0].text.strip()
+    except Exception as e:
+        logger.warning(f"Narration failed: {e}")
+        return ""

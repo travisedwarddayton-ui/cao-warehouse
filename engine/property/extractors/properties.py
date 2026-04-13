@@ -1,13 +1,12 @@
-"""Property Extractor -- pulls property data from Buildium.
+"""Property Extractor — writes :Property nodes directly to Neo4j.
 
 Currently generates mock data. Replace with Buildium API integration
 once API credentials are confirmed with Carlos.
 """
 
-import os
 from datetime import date
 
-import pandas as pd
+from graph_db import run_write_batch
 
 
 MOCK_PROPERTIES = [
@@ -22,16 +21,20 @@ MOCK_PROPERTIES = [
 ]
 
 
-def extract_properties(target_date: date, data_dir: str) -> int:
-    """Extract current property roster from Buildium. Returns record count."""
-
-    out_dir = os.path.join(data_dir, "properties")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f"{target_date}.parquet")
+def extract_properties(target_date: date, data_dir: str = None) -> int:
+    """Extract current property roster and write to Neo4j. Returns record count."""
 
     # TODO: Replace with Buildium API call
-    df = pd.DataFrame(MOCK_PROPERTIES)
-    df["snapshot_date"] = str(target_date)
-    df.to_parquet(out_path, index=False)
+    rows = [{**p, "snapshot_date": str(target_date)} for p in MOCK_PROPERTIES]
 
-    return len(MOCK_PROPERTIES)
+    run_write_batch("""
+        UNWIND $rows AS row
+        MERGE (p:Property {property_id: row.property_id})
+        SET p.address      = row.address,
+            p.owner        = row.owner,
+            p.unit_number  = row.unit_number,
+            p.snapshot_date = row.snapshot_date,
+            p.extracted_at = datetime()
+    """, rows)
+
+    return len(rows)

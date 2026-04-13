@@ -1,4 +1,4 @@
-"""Attendance Extractor — pulls daily check-in records.
+"""Attendance Extractor — writes :Attendance nodes directly to Neo4j.
 
 Currently generates mock data. Replace with access-control system
 integration once confirmed with Carlos.
@@ -6,27 +6,20 @@ integration once confirmed with Carlos.
 Some members show declining attendance to simulate churn risk.
 """
 
-import os
 import random
 from datetime import date, datetime
 
-import pandas as pd
-
+from graph_db import run_write_batch
 from fitness.extractors.members import MOCK_MEMBERS
 
 
 CLASS_TYPES = ["yoga", "spinning", "crossfit", "pilates", "boxing", "open_gym", "hiit", "strength"]
 
-# Members who will show declining attendance (simulate churn risk)
 DECLINING_MEMBER_IDS = {"M003", "M008", "M015", "M022", "M027"}
 
 
-def extract_attendance(target_date: date, data_dir: str) -> int:
-    """Extract daily attendance/check-in records. Returns record count."""
-
-    out_dir = os.path.join(data_dir, "attendance")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f"{target_date}.parquet")
+def extract_attendance(target_date: date, data_dir: str = None) -> int:
+    """Extract daily attendance/check-in records and write to Neo4j. Returns record count."""
 
     # TODO: Replace with access-control system integration
     records = []
@@ -37,7 +30,6 @@ def extract_attendance(target_date: date, data_dir: str) -> int:
 
         member_id = member["member_id"]
 
-        # Declining members: lower probability of showing up
         if member_id in DECLINING_MEMBER_IDS:
             show_probability = 0.15
         elif member["status"] == "at_risk":
@@ -54,13 +46,25 @@ def extract_attendance(target_date: date, data_dir: str) -> int:
             )
 
             records.append({
-                "member_id": member_id,
-                "date": str(target_date),
+                "attendance_id": f"ATT-{target_date.strftime('%Y%m%d')}-{member_id}",
+                "member_id":     member_id,
+                "date":          str(target_date),
                 "check_in_time": check_in.isoformat(),
-                "class_type": random.choice(CLASS_TYPES),
+                "class_type":    random.choice(CLASS_TYPES),
             })
 
-    df = pd.DataFrame(records)
-    df.to_parquet(out_path, index=False)
+    if records:
+        run_write_batch("""
+            UNWIND $rows AS row
+            MERGE (a:Attendance {attendance_id: row.attendance_id})
+            SET a.member_id     = row.member_id,
+                a.date          = row.date,
+                a.check_in_time = row.check_in_time,
+                a.class_type    = row.class_type,
+                a.extracted_at  = datetime()
+            WITH a, row
+            MATCH (m:Member {member_id: row.member_id})
+            MERGE (a)-[:BY_MEMBER]->(m)
+        """, records)
 
     return len(records)

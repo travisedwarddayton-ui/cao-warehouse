@@ -1,0 +1,133 @@
+{
+  "id": "OGUDxoAyY5MhYxdS",
+  "name": "dashboard-refresh",
+  "active": 0,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "15 6 * * *"
+            }
+          ]
+        }
+      },
+      "name": "Daily 6:15am (after neo4j refresh)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "c3b7eb5d-450c-44a8-8dea-aed0d37450f1"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/dashboard/next-best-actions",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "name": "Generate Next Best Actions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        300
+      ],
+      "id": "a659471b-12e7-4726-83d1-cfeaea40e9f6"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/dashboard/alerts-summary",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "name": "Compile Alert Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        300
+      ],
+      "id": "d78b8747-f3c3-43be-956d-ca9951979105"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "dash-log",
+              "name": "dashboard_status",
+              "value": "=Dashboard refreshed. Actions: {{ $json.action_count || 0 }}, Alerts: {{ $json.alert_count || 0 }}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "name": "Log Dashboard Status",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        900,
+        300
+      ],
+      "id": "8c710a26-d736-4ba6-9058-d5decdb67f4d"
+    }
+  ],
+  "connections": {
+    "Daily 6:15am (after neo4j refresh)": {
+      "main": [
+        [
+          {
+            "node": "Generate Next Best Actions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Next Best Actions": {
+      "main": [
+        [
+          {
+            "node": "Compile Alert Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compile Alert Summary": {
+      "main": [
+        [
+          {
+            "node": "Log Dashboard Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": null,
+  "versionId": "de6fd3d2-0e35-4d6a-9ee4-15f16376a1c1",
+  "triggerCount": 0,
+  "meta": null,
+  "parentFolderId": null,
+  "createdAt": "2026-03-17 20:06:21.323",
+  "updatedAt": "2026-03-17 20:06:21.323",
+  "isArchived": 0,
+  "versionCounter": 1,
+  "description": null,
+  "activeVersionId": null
+}

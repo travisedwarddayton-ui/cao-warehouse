@@ -1,4 +1,4 @@
-"""ATH Movil Deposit Extractor — parses deposit notification emails.
+"""ATH Movil Deposit Extractor — writes :SBDeposit nodes directly to Neo4j.
 
 Currently generates mock data. Replace with IMAP email parsing
 once the email account details are confirmed with Carlos.
@@ -6,36 +6,30 @@ once the email account details are confirmed with Carlos.
 ATH Movil emails contain: depositor name, phone number, amount.
 """
 
-import os
 import random
 from datetime import date, datetime
 
-import pandas as pd
-
+from graph_db import run_write_batch
 
 MOCK_PLAYERS = [
-    {"name": "Carlos Rivera", "phone": "+17875551001", "player_id": "P001"},
-    {"name": "Maria Santos", "phone": "+17875551002", "player_id": "P002"},
-    {"name": "Jose Martinez", "phone": "+17875551003", "player_id": "P003"},
-    {"name": "Ana Lopez", "phone": "+17875551004", "player_id": "P004"},
-    {"name": "Luis Garcia", "phone": "+17875551005", "player_id": "P005"},
-    {"name": "Carmen Diaz", "phone": "+17875551006", "player_id": "P006"},
-    {"name": "Pedro Ruiz", "phone": "+17875551007", "player_id": "P007"},
-    {"name": "Sofia Torres", "phone": "+17875551008", "player_id": "P008"},
-    {"name": "Diego Morales", "phone": "+17875551009", "player_id": "P009"},
-    {"name": "Isabel Reyes", "phone": "+17875551010", "player_id": "P010"},
+    {"name": "Carlos Rivera",  "phone": "+17875551001", "player_id": "P001"},
+    {"name": "Maria Santos",   "phone": "+17875551002", "player_id": "P002"},
+    {"name": "Jose Martinez",  "phone": "+17875551003", "player_id": "P003"},
+    {"name": "Ana Lopez",      "phone": "+17875551004", "player_id": "P004"},
+    {"name": "Luis Garcia",    "phone": "+17875551005", "player_id": "P005"},
+    {"name": "Carmen Diaz",    "phone": "+17875551006", "player_id": "P006"},
+    {"name": "Pedro Ruiz",     "phone": "+17875551007", "player_id": "P007"},
+    {"name": "Sofia Torres",   "phone": "+17875551008", "player_id": "P008"},
+    {"name": "Diego Morales",  "phone": "+17875551009", "player_id": "P009"},
+    {"name": "Isabel Reyes",   "phone": "+17875551010", "player_id": "P010"},
 ]
 
 # Phones that don't belong to any player (simulate mismatch)
 UNKNOWN_PHONES = ["+17875559901", "+17875559902"]
 
 
-def extract_deposits(target_date: date, data_dir: str) -> int:
-    """Extract ATH Movil deposit emails for a given date. Returns record count."""
-
-    out_dir = os.path.join(data_dir, "deposits")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f"{target_date}.parquet")
+def extract_deposits(target_date: date, data_dir: str = None) -> int:
+    """Extract ATH Movil deposit emails for a given date and write to Neo4j. Returns record count."""
 
     # TODO: Replace with IMAP email parsing
     # 1. Connect to email account
@@ -62,16 +56,23 @@ def extract_deposits(target_date: date, data_dir: str) -> int:
             name = f"Unknown Depositor {i}"
 
         records.append({
-            "deposit_id": f"ATH-{target_date.strftime('%Y%m%d')}-{i+1:04d}",
-            "timestamp": timestamp.isoformat(),
-            "depositor_name": name,
+            "deposit_id":      f"ATH-{target_date.strftime('%Y%m%d')}-{i+1:04d}",
+            "date":            str(target_date),
+            "timestamp":       timestamp.isoformat(),
+            "depositor_name":  name,
             "depositor_phone": phone,
-            "amount": round(random.uniform(10, 500), 2),
-            "email_subject": f"ATH Movil - Deposito de {name}",
-            "raw_parsed": True,
+            "amount":          round(random.uniform(10, 500), 2),
         })
 
-    df = pd.DataFrame(records)
-    df.to_parquet(out_path, index=False)
+    run_write_batch("""
+        UNWIND $rows AS row
+        MERGE (d:SBDeposit {deposit_id: row.deposit_id})
+        SET d.date            = row.date,
+            d.timestamp       = row.timestamp,
+            d.depositor_name  = row.depositor_name,
+            d.depositor_phone = row.depositor_phone,
+            d.amount          = row.amount,
+            d.extracted_at    = datetime()
+    """, records)
 
     return len(records)

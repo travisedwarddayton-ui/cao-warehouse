@@ -1,4 +1,4 @@
-"""Cao Holdings — Operational Dashboard
+"""CAO Holdings — Operational Dashboard
 
 Multi-LOB operational dashboard powered by BigQuery.
 Deployed on GCP Cloud Run via Streamlit.
@@ -17,27 +17,33 @@ PROJECT_ID = os.environ.get("GCP_PROJECT", "cao-bakery-1544556972380")
 SA_FILE = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", None)
 
 st.set_page_config(
-    page_title="Cao Holdings — Operations",
-    page_icon="🏪",
+    page_title="CAO Holdings — Operations",
+    page_icon="🔴",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-# === Styles ===
+# === Styles — CAO brand: #dd3333 red / #a50c00 burgundy / Nunito font ===
 st.markdown("""
 <style>
+    @import url('https://fonts.googleapis.com/css2?family=Nunito:wght@400;700;900&display=swap');
+    html, body, [class*="st-"] { font-family: 'Nunito', sans-serif !important; }
     .main > div { padding-top: 1rem; }
     .metric-card {
-        background: linear-gradient(135deg, #1e3a5f 0%, #2d5a8e 100%);
+        background: linear-gradient(135deg, #a50c00 0%, #dd3333 100%);
         border-radius: 12px; padding: 20px; color: white; text-align: center;
     }
-    .metric-value { font-size: 2.2rem; font-weight: 700; margin: 4px 0; }
+    .metric-value { font-size: 2.2rem; font-weight: 900; margin: 4px 0; }
     .metric-label { font-size: 0.85rem; opacity: 0.8; }
     .metric-delta { font-size: 0.9rem; }
-    .urgent { border-left: 4px solid #ef4444; padding-left: 12px; margin: 8px 0; }
+    .urgent { border-left: 4px solid #dd3333; padding-left: 12px; margin: 8px 0; }
     .warning { border-left: 4px solid #f59e0b; padding-left: 12px; margin: 8px 0; }
     .ok { border-left: 4px solid #22c55e; padding-left: 12px; margin: 8px 0; }
-    div[data-testid="stMetric"] { background: #f8fafc; border-radius: 8px; padding: 12px; }
+    div[data-testid="stMetric"] { background: #fff8f6; border-radius: 8px; padding: 12px; }
+    .cao-logo { font-family: 'Nunito', sans-serif; font-weight: 900; font-size: 1.6rem;
+                color: #dd3333; letter-spacing: 0.04em; line-height: 1; }
+    .cao-sub  { font-size: 0.7rem; color: #a50c00; letter-spacing: 0.12em;
+                text-transform: uppercase; font-weight: 700; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -62,18 +68,18 @@ def run_query(query: str) -> pd.DataFrame:
 
 # === Navigation ===
 PAGES = {
-    "🏠 Command Center": "command_center",
-    "🍞 Bakery": "bakery",
-    "📧 Email Intelligence": "email",
-    "🎰 Sportsbook": "sportsbook",
-    "🏠 Property": "property",
-    "💪 Fitness": "fitness",
+    "Command Center": "command_center",
+    "Bakery": "bakery",
+    "Email Intelligence": "email",
+    "Sportsbook": "sportsbook",
+    "Property": "property",
+    "Fitness": "fitness",
 }
 
 # Sidebar
 with st.sidebar:
-    st.image("https://img.icons8.com/fluency/96/shop.png", width=60)
-    st.title("Cao Holdings")
+    st.markdown('<div class="cao-logo">CAO</div><div class="cao-sub">Holdings</div>', unsafe_allow_html=True)
+    st.divider()
     page = st.radio("", list(PAGES.keys()), label_visibility="collapsed")
     st.divider()
     st.caption(f"Last refresh: {datetime.now().strftime('%I:%M %p')}")
@@ -86,7 +92,7 @@ with st.sidebar:
 # PAGE: COMMAND CENTER
 # ============================================================
 def page_command_center():
-    st.title("🏪 Cao Holdings — Command Center")
+    st.title("CAO Holdings — Command Center")
     st.caption(f"{datetime.now().strftime('%A, %B %d, %Y')}")
 
     # KPI row
@@ -133,7 +139,7 @@ def page_command_center():
                 fig = px.bar(email_daily, x="day", y="cnt", color="account",
                             title="Emails per Day by Account",
                             labels={"cnt": "Emails", "day": "Date"},
-                            color_discrete_sequence=["#1e3a5f", "#e94560"])
+                            color_discrete_sequence=["#dd3333", "#a50c00"])
                 fig.update_layout(height=350, margin=dict(t=40, b=20))
                 st.plotly_chart(fig, use_container_width=True)
             else:
@@ -189,8 +195,8 @@ def page_command_center():
 # PAGE: BAKERY
 # ============================================================
 def page_bakery():
-    st.title("🍞 Bakery Operations")
-    st.caption("Cao Bakery & Cafe — ~20 stores across South Florida")
+    st.title("Bakery Operations")
+    st.caption("CAO Bakery & Cafe — ~20 stores across South Florida")
 
     tab1, tab2, tab3 = st.tabs(["📊 Store Performance", "📦 Vendor Activity", "💰 Deposits"])
 
@@ -224,7 +230,7 @@ def page_bakery():
             """)
             if len(store_emails) > 0:
                 fig = px.bar(store_emails, x="store", y="emails",
-                            color_discrete_sequence=["#1e3a5f"],
+                            color_discrete_sequence=["#dd3333"],
                             title="Email Volume by Store Location")
                 fig.update_layout(height=400, margin=dict(t=40, b=20))
                 st.plotly_chart(fig, use_container_width=True)
@@ -258,7 +264,7 @@ def page_bakery():
 # PAGE: EMAIL INTELLIGENCE
 # ============================================================
 def page_email():
-    st.title("📧 Email Intelligence")
+    st.title("Email Intelligence")
 
     col1, col2, col3, col4 = st.columns(4)
 
@@ -296,7 +302,7 @@ def page_email():
             if len(daily) > 0:
                 fig = px.area(daily.sort_values("day"), x="day", y="emails",
                              title="Email Volume (Last 90 Days)",
-                             color_discrete_sequence=["#1e3a5f"])
+                             color_discrete_sequence=["#dd3333"])
                 fig.update_layout(height=400, margin=dict(t=40, b=20))
                 st.plotly_chart(fig, use_container_width=True)
         except:
@@ -339,7 +345,7 @@ def page_email():
             if len(labels) > 0:
                 fig = px.treemap(labels, path=["label"], values="cnt",
                                 title="Email Label Distribution",
-                                color="cnt", color_continuous_scale="Blues")
+                                color="cnt", color_continuous_scale=["#fff8f6", "#dd3333", "#a50c00"])
                 fig.update_layout(height=500, margin=dict(t=40, b=20))
                 st.plotly_chart(fig, use_container_width=True)
         except:
@@ -350,7 +356,7 @@ def page_email():
 # PAGE: SPORTSBOOK
 # ============================================================
 def page_sportsbook():
-    st.title("🎰 Winin Sportsbook — Puerto Rico")
+    st.title("Winin Sportsbook — Puerto Rico")
     st.info("🔒 Sportsbook data pipeline activates once Winin platform credentials are provided via intake form.")
 
     col1, col2, col3 = st.columns(3)
@@ -373,7 +379,7 @@ def page_sportsbook():
 # PAGE: PROPERTY
 # ============================================================
 def page_property():
-    st.title("🏠 RPM Miami — Rental Properties")
+    st.title("RPM Miami — Rental Properties")
     st.info("🔒 Property data pipeline activates once Buildium credentials are provided via intake form.")
 
     col1, col2, col3 = st.columns(3)
@@ -396,7 +402,7 @@ def page_property():
 # PAGE: FITNESS
 # ============================================================
 def page_fitness():
-    st.title("💪 Duo Recovery & Sweat 440")
+    st.title("Duo Recovery & Sweat 440")
 
     tab1, tab2 = st.tabs(["Duo Recovery", "Sweat 440"])
 
@@ -451,4 +457,4 @@ elif page_func == "fitness":
 
 # Footer
 st.divider()
-st.caption("Cao Holdings — Real-Time Data Solutions LLC | Powered by BigQuery + Gemini + Neo4j")
+st.caption("CAO Holdings — Operations Platform · Real-Time Data Solutions LLC · Powered by DuckDB + Neo4j + Ollama")

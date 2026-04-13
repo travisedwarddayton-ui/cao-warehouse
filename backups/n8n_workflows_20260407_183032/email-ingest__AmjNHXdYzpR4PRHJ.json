@@ -1,0 +1,220 @@
+{
+  "id": "AmjNHXdYzpR4PRHJ",
+  "name": "email-ingest",
+  "active": 0,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "name": "Every 5 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "39cde31d-f66d-4980-938d-7c5e85b9f087"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/extract",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "name": "Extract Emails",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        250,
+        300
+      ],
+      "id": "df463a45-13f4-4df2-870a-5200acbdf489"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/embed",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "name": "Embed Emails",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        300
+      ],
+      "id": "ef593284-eb54-4e21-bcf6-ba0ee881b1e7"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/email/classify",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "name": "Classify Emails",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        750,
+        300
+      ],
+      "id": "216c1ac8-cb7a-4b9f-bddb-f9714aba97c2"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "urgent-check",
+              "leftValue": "={{ $json.action_required_count }}",
+              "rightValue": 1,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ]
+        }
+      },
+      "name": "Has Urgent Items?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        300
+      ],
+      "id": "6ac75ab5-14dd-4abb-acee-d54db90cdf4f"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "alert-msg",
+              "name": "alert_message",
+              "value": "=URGENT: {{ $json.action_required_count }} emails need attention. Top urgency items classified.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "name": "Prepare Alert",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1250,
+        200
+      ],
+      "id": "e6d47a81-432c-4f5a-9989-da7fd18578c6"
+    },
+    {
+      "parameters": {},
+      "name": "No Urgent Items",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1250,
+        400
+      ],
+      "id": "c33759f1-0828-452f-89a3-190fe8c97c27"
+    }
+  ],
+  "connections": {
+    "Every 5 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Extract Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Emails": {
+      "main": [
+        [
+          {
+            "node": "Embed Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embed Emails": {
+      "main": [
+        [
+          {
+            "node": "Classify Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Emails": {
+      "main": [
+        [
+          {
+            "node": "Has Urgent Items?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Urgent Items?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Urgent Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": null,
+  "versionId": "6c65e9e2-2654-4a6a-b222-137b4d182b46",
+  "triggerCount": 0,
+  "meta": null,
+  "parentFolderId": null,
+  "createdAt": "2026-03-17 20:01:04.334",
+  "updatedAt": "2026-03-17 20:01:04.334",
+  "isArchived": 0,
+  "versionCounter": 1,
+  "description": null,
+  "activeVersionId": null
+}

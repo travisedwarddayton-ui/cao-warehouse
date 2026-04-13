@@ -8,9 +8,9 @@ The system migrates from a local Docker stack to GCP-managed services for produc
 
 | Role | Docker (dev) | GCP (production) | Why |
 |------|-------------|-------------------|-----|
-| **Source of truth** | DuckDB (warehouse.duckdb) | **BigQuery** (dataset: bakery) | Serverless, no disk management, free tier covers volume |
+| **Source of truth** | Neo4j (bolt://neo4j:7687) | **Neo4j Aura Free** | Managed, 200K nodes free, same Cypher |
 | **Orchestration** | n8n (Docker :5678) | **Cloud Run** (n8n container) | Scales to zero, no VM to manage |
-| **Graph intelligence** | Neo4j (Docker :7474) | **Neo4j Aura Free** | Managed, 200K nodes free, same Cypher |
+| **Graph intelligence** | Neo4j (Docker :7474) | **Neo4j Aura Free** | Community detection, vector index, cross-LOB traversals |
 | **LLM classification** | Ollama (Docker :11434) | **Gemini 2.5 Flash** (Vertex AI) | Pay-per-use, no GPU management |
 | **Compute engine** | FastAPI (Docker :8100) | **Cloud Run** (engine container) | Same Docker image, GCP hosts it |
 | **Email access** | IMAP (passwords) | **Gmail API** (service account) | Domain-wide delegation, no passwords |
@@ -146,17 +146,10 @@ n8n trigger (cron 6am)
 
 ## Engine Changes Required
 
-### db.py — BigQuery replaces DuckDB
+### graph_db.py — Neo4j is already the sole store
 
-```python
-# Before (DuckDB)
-import duckdb
-con = duckdb.connect("/app/data/db/warehouse.duckdb")
-
-# After (BigQuery)
-from google.cloud import bigquery
-client = bigquery.Client(project="cao-bakery-1544556972380")
-```
+`db.py` has been removed. All engine modules import from `graph_db.py` directly.
+Neo4j holds all structured data, vectors, and relationships — no BigQuery migration needed for the engine.
 
 ### graph.py — Gmail labels as communities
 

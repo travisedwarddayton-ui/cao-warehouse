@@ -1,4 +1,4 @@
-"""IMAP IDLE Stream — persistent connection that writes emails to Parquet on arrival.
+"""IMAP IDLE Stream — persistent connection that writes emails to Neo4j on arrival.
 
 Uses IMAP IDLE (RFC 2177) for push-based email delivery. Each account
 gets a dedicated thread with its own IMAP connection. When a new email
@@ -29,9 +29,19 @@ import logging
 from datetime import datetime, date
 from dataclasses import dataclass, field
 
-import pandas as pd
+from graph_db import run_write_batch
 
 logger = logging.getLogger(__name__)
+
+# Account → LOB mapping
+ACCOUNT_LOB = {
+    "Cdevarona5@gmail.com":       "executive",
+    "Carlos@duorecovery.com":     "fitness",
+    "Carlos@rpmmiami.com":        "property",
+    "Cdevarona@wininpr.com":      "sportsbook",
+    "Accounting@wininpr.com":     "sportsbook",
+    "Caorlos@caobakerycafe.com":  "bakery",
+}
 
 
 @dataclass
@@ -180,49 +190,51 @@ class AccountStream(threading.Thread):
         return emails
 
     def write_emails(self, emails: list[ParsedEmail]):
-        """Write parsed emails to Parquet, appending to today's file."""
+        """Write parsed emails to Neo4j. MERGE deduplicates by email_id."""
         if not emails:
             return
 
-        out_dir = os.path.join(self.data_dir, "emails")
-        os.makedirs(out_dir, exist_ok=True)
-
-        today = date.today()
-        out_path = os.path.join(out_dir, f"{today}.parquet")
-
         records = [
             {
-                "email_id": e.email_id,
-                "account": e.account,
-                "sender": e.sender,
-                "subject": e.subject,
-                "body_preview": e.body_preview,
-                "date": e.date,
-                "business_line": "",  # set by classification
-                "urgency_score": 0,
+                "email_id":        e.email_id,
+                "account":         e.account,
+                "sender":          e.sender,
+                "subject":         e.subject,
+                "body_preview":    e.body_preview,
+                "date":            e.date,
+                "business_line":   ACCOUNT_LOB.get(e.account, "executive"),
+                "urgency_score":   0,
                 "action_required": False,
-                "status": "unresolved",
-                "message_id": e.message_id,
+                "status":          "unresolved",
+                "message_id":      e.message_id,
                 "has_attachments": e.has_attachments,
                 "attachment_names": e.attachment_names,
             }
             for e in emails
         ]
 
-        new_df = pd.DataFrame(records)
+        run_write_batch("""
+            UNWIND $rows AS row
+            MERGE (em:Email {email_id: row.email_id})
+            SET em.account          = row.account,
+                em.sender           = row.sender,
+                em.subject          = row.subject,
+                em.body_preview     = row.body_preview,
+                em.date             = datetime(row.date),
+                em.business_line    = row.business_line,
+                em.urgency_score    = row.urgency_score,
+                em.action_required  = row.action_required,
+                em.status           = row.status,
+                em.message_id       = row.message_id,
+                em.has_attachments  = row.has_attachments,
+                em.attachment_names = row.attachment_names
+            MERGE (a:Account {email: row.account})
+            MERGE (em)-[:RECEIVED_BY]->(a)
+            MERGE (c:Contact {email: row.sender})
+            MERGE (em)-[:SENT_BY]->(c)
+        """, records)
 
-        # Append to existing file if it exists
-        if os.path.exists(out_path):
-            existing_df = pd.read_parquet(out_path)
-            # Deduplicate by message_id
-            combined = pd.concat([existing_df, new_df]).drop_duplicates(
-                subset=["message_id"], keep="first"
-            )
-            combined.to_parquet(out_path, index=False)
-        else:
-            new_df.to_parquet(out_path, index=False)
-
-        logger.info(f"[{self.account.email}] Wrote {len(emails)} emails to {out_path}")
+        logger.info(f"[{self.account.email}] Wrote {len(emails)} emails to Neo4j")
 
     def idle_loop(self, conn):
         """IMAP IDLE loop — waits for server push notifications."""

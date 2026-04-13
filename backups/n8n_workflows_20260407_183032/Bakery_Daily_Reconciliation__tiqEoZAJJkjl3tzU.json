@@ -1,0 +1,352 @@
+{
+  "id": "tiqEoZAJJkjl3tzU",
+  "name": "Bakery Daily Reconciliation",
+  "active": 0,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 6 * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron",
+      "name": "Daily 6am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/extract/pos",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "extract-pos",
+      "name": "POS \u2192 DuckDB",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        260,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/extract/r365",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "extract-r365",
+      "name": "R365 \u2192 DuckDB",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        260,
+        50
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/extract/uber",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "extract-uber",
+      "name": "Uber Eats \u2192 DuckDB",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        260,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "chooseBranch",
+        "output": "wait"
+      },
+      "id": "wait-pos-r365",
+      "name": "Wait POS + R365",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        520,
+        -25
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/reconcile/pos-r365",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"auto_approve_threshold\": 0.0}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "reconcile-pos",
+      "name": "Reconcile POS vs R365",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        740,
+        -25
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "flagged-check",
+              "leftValue": "={{ $json.flagged }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-flagged",
+      "name": "Mismatches?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        960,
+        -25
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_EMAIL_FROM }}",
+        "toEmail": "={{ $env.ALERT_EMAIL_TO }}",
+        "subject": "=Bakery POS \u2014 {{ $json.flagged }} stores flagged ({{ $json.target_date }})",
+        "emailType": "text",
+        "message": "=POS vs R365 for {{ $json.target_date }}:\n\nStores: {{ $json.total_stores }} | Approved: {{ $json.auto_approved }} | Flagged: {{ $json.flagged }}\n\nFlagged:\n{{ JSON.stringify($json.results.filter(r => r.status === 'flagged'), null, 2) }}"
+      },
+      "id": "alert-amy",
+      "name": "Email Amy \u2014 Flagged",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1200,
+        -125
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/approve/pos-r365",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "approve-pos",
+      "name": "Approve \u2192 R365",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        50
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/uber/journal-entries",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "uber-journal",
+      "name": "Calculate Uber Net",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        520,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://engine:8100/bakery/approve/uber-journal",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "approve-uber",
+      "name": "Journal Entries \u2192 R365",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        740,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Daily 6am": {
+      "main": [
+        [
+          {
+            "node": "POS \u2192 DuckDB",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "R365 \u2192 DuckDB",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Uber Eats \u2192 DuckDB",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "POS \u2192 DuckDB": {
+      "main": [
+        [
+          {
+            "node": "Wait POS + R365",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "R365 \u2192 DuckDB": {
+      "main": [
+        [
+          {
+            "node": "Wait POS + R365",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Wait POS + R365": {
+      "main": [
+        [
+          {
+            "node": "Reconcile POS vs R365",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reconcile POS vs R365": {
+      "main": [
+        [
+          {
+            "node": "Mismatches?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mismatches?": {
+      "main": [
+        [
+          {
+            "node": "Email Amy \u2014 Flagged",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Approve \u2192 R365",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Uber Eats \u2192 DuckDB": {
+      "main": [
+        [
+          {
+            "node": "Calculate Uber Net",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate Uber Net": {
+      "main": [
+        [
+          {
+            "node": "Journal Entries \u2192 R365",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": null,
+  "versionId": "21f0d66c-d648-4dff-a2f2-45883114c7ea",
+  "triggerCount": 0,
+  "meta": null,
+  "parentFolderId": null,
+  "createdAt": "2026-03-17 20:01:04.324",
+  "updatedAt": "2026-03-17 20:01:04.324",
+  "isArchived": 0,
+  "versionCounter": 1,
+  "description": null,
+  "activeVersionId": null
+}

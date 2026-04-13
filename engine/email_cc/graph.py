@@ -2,24 +2,22 @@
 
 Each email is a Neo4j node with:
   - embedding: 384-dim vector stored ON the node (native Vector type)
-  - SIMILAR_TO: edges from Neo4j vector index search (not DuckDB)
+  - SIMILAR_TO: edges from Neo4j vector index search
   - SENT_BY: sender contact
   - RECEIVED_BY: which email account received it
   - ABOUT: extracted entity references (stores, tenants, players, etc.)
   - REPLY_TO: thread chain (via In-Reply-To / References headers)
   - IN_COMMUNITY: community membership (Louvain detected)
 
-Vectors live in Neo4j so a single Cypher query can do:
-  semantic search + graph traversal + community lookup = one operation.
-
-DuckDB remains source of truth for structured fields (email.emails table).
-Neo4j owns the intelligence: vectors, relationships, communities.
+Neo4j is the single source of truth — no DuckDB.
+A single Cypher query delivers: semantic search + graph traversal + community lookup.
 
 Pipeline:
-  1. DuckDB: INSERT structured fields (source of truth)
-  2. sentence-transformer: embed → 384-dim vector
-  3. Neo4j: CREATE (:Email {embedding: $vec}) + edges + community classify
-  4. RAG: single Cypher query for semantic + structural context
+  1. IMAP stream → :Email nodes created (via imap_stream.py)
+  2. sentence-transformer: embed → 384-dim vector stored ON the node
+  3. /graph/build: SIMILAR_TO edges via vector index, ABOUT edges from entity extraction
+  4. /graph/detect-communities: Louvain on SIMILAR_TO edges (GDS)
+  5. RAG: single Cypher query for full context
 """
 
 import os
@@ -27,7 +25,7 @@ import re
 import logging
 from datetime import datetime
 
-import httpx
+import anthropic
 from neo4j import GraphDatabase
 
 logger = logging.getLogger(__name__)
@@ -35,7 +33,7 @@ logger = logging.getLogger(__name__)
 NEO4J_URI = os.environ.get("NEO4J_URI", "bolt://neo4j:7687")
 NEO4J_USER = os.environ.get("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.environ.get("NEO4J_PASSWORD", "cao_warehouse_2026")
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 
 # Entity patterns for ABOUT edges
 STORE_PATTERN = re.compile(r"store[_\s#]?(\d+)", re.IGNORECASE)
@@ -318,137 +316,121 @@ def semantic_search_graph(query_embedding: list[float], limit: int = 10, filters
     return results
 
 
-def bulk_build_graph(db_connection) -> dict:
-    """Build the full email graph from DuckDB with embeddings stored on Neo4j nodes.
+def bulk_build_graph() -> dict:
+    """Build/refresh the email graph — embed unembedded nodes and wire up SIMILAR_TO edges.
+
+    Assumes :Email nodes already exist (populated by IMAP streaming or /email/extract).
+    No DuckDB — operates entirely on Neo4j.
 
     Pipeline:
-      1. DuckDB → Arrow table (zero-copy, structured fields)
+      1. Query :Email nodes without embeddings
       2. sentence-transformer embeds each batch in-process
-      3. Arrow batches → Neo4j UNWIND (nodes with embedding ON the node)
-      4. Batch create SENT_BY, RECEIVED_BY, ABOUT edges
-      5. Neo4j vector index builds SIMILAR_TO edges (all in Neo4j, no DuckDB vectors)
-
-    Vectors live in Neo4j so RAG queries combine semantic search + graph traversal
-    in a single Cypher query.
+      3. Write embeddings back onto nodes
+      4. Create SENT_BY, RECEIVED_BY, ABOUT edges
+      5. Build SIMILAR_TO edges via Neo4j vector index
     """
     from email_cc.embeddings import embed_batch
-    import numpy as np
 
-    con = db_connection
-    BATCH_SIZE = 500  # smaller batches because each row now includes a 384-dim vector
+    BATCH_SIZE = 500
 
-    # Step 1: DuckDB → Arrow table (zero-copy)
-    arrow_table = con.execute("""
-        SELECT email_id, account, sender, subject, body_preview,
-               date::VARCHAR as date, business_line,
-               urgency_score, action_required, status
-        FROM email.emails
-    """).fetch_arrow_table()
-
-    total_emails = arrow_table.num_rows
-    if total_emails == 0:
-        return {"error": "No emails in DuckDB"}
-
-    logger.info(f"Building graph from {total_emails} emails (vectors on Neo4j nodes)...")
-
-    # Initialize constraints + vector index
     init_constraints()
 
     driver = _get_driver()
+    total_embedded = 0
     total_edges = 0
     total_entities = 0
 
-    # Step 2-4: For each batch: embed → create nodes with vectors → create edges
+    # Step 1: Find emails without embeddings
     with driver.session() as session:
-        for i in range(0, total_emails, BATCH_SIZE):
-            batch = arrow_table.slice(i, min(BATCH_SIZE, total_emails - i))
-            rows = batch.to_pylist()
+        unembedded = session.run("""
+            MATCH (e:Email)
+            WHERE e.embedding IS NULL
+            RETURN e.email_id AS email_id, e.account AS account, e.sender AS sender,
+                   e.subject AS subject, e.body_preview AS body_preview,
+                   toString(e.date) AS date, e.business_line AS business_line,
+                   e.urgency_score AS urgency_score, e.action_required AS action_required,
+                   e.status AS status
+        """).data()
 
-            # Clean None/NaN values
-            for row in rows:
-                for k, v in row.items():
-                    if v is None or (isinstance(v, float) and v != v):
-                        row[k] = None
-                if not row.get("date"):
-                    row["date"] = datetime.utcnow().isoformat()
+    total_unembedded = len(unembedded)
 
-            # Embed this batch (sentence-transformer, in-process)
-            texts = [(r.get("subject") or "") + " " + (r.get("body_preview") or "") for r in rows]
-            vectors = embed_batch(texts)
+    if total_unembedded > 0:
+        logger.info(f"Embedding {total_unembedded} emails...")
 
-            # Attach embedding to each row
-            for j, row in enumerate(rows):
-                row["embedding"] = vectors[j].tolist()
+        with driver.session() as session:
+            for i in range(0, total_unembedded, BATCH_SIZE):
+                batch = unembedded[i:i + BATCH_SIZE]
 
-            # Bulk create Email nodes WITH embedding
-            session.run("""
-                UNWIND $rows AS row
-                MERGE (e:Email {email_id: row.email_id})
-                SET e.account = row.account,
-                    e.sender = row.sender,
-                    e.subject = row.subject,
-                    e.body_preview = row.body_preview,
-                    e.date = datetime(row.date),
-                    e.business_line = row.business_line,
-                    e.urgency_score = row.urgency_score,
-                    e.action_required = row.action_required,
-                    e.status = row.status,
-                    e.embedding = row.embedding
-            """, rows=rows)
+                # Normalize dates
+                for row in batch:
+                    if not row.get("date"):
+                        row["date"] = datetime.utcnow().isoformat()
 
-            # Bulk create Account nodes + RECEIVED_BY edges
-            session.run("""
-                UNWIND $rows AS row
-                WITH row WHERE row.account IS NOT NULL
-                MERGE (a:Account {email: row.account})
-                SET a.business_line = row.account
-                WITH a, row
-                MATCH (e:Email {email_id: row.email_id})
-                MERGE (e)-[:RECEIVED_BY]->(a)
-            """, rows=rows)
+                # Embed batch
+                texts = [(r.get("subject") or "") + " " + (r.get("body_preview") or "") for r in batch]
+                vectors = embed_batch(texts)
 
-            # Bulk create Contact nodes + SENT_BY edges
-            session.run("""
-                UNWIND $rows AS row
-                WITH row WHERE row.sender IS NOT NULL
-                MERGE (c:Contact {email: row.sender})
-                WITH c, row
-                MATCH (e:Email {email_id: row.email_id})
-                MERGE (e)-[:SENT_BY]->(c)
-            """, rows=rows)
+                # Write embeddings back to nodes
+                embed_rows = [{"email_id": row["email_id"], "embedding": vectors[j].tolist()}
+                              for j, row in enumerate(batch)]
+                session.run("""
+                    UNWIND $rows AS row
+                    MATCH (e:Email {email_id: row.email_id})
+                    SET e.embedding = row.embedding
+                """, rows=embed_rows)
 
-            # Extract entities and create ABOUT edges
-            for row in rows:
-                text = (row.get("subject") or "") + " " + (row.get("body_preview") or "")
-                entities = extract_entities(text)
-                for entity in entities:
-                    try:
-                        session.run(f"""
-                            MERGE (ent:{entity['type']} {{{entity['key']}: $entity_id}})
-                            WITH ent
-                            MATCH (e:Email {{email_id: $email_id}})
-                            MERGE (e)-[:ABOUT]->(ent)
-                        """, entity_id=entity["id"], email_id=row["email_id"])
-                        total_entities += 1
-                    except Exception:
-                        pass
+                # RECEIVED_BY edges → Account nodes
+                session.run("""
+                    UNWIND $rows AS row
+                    WITH row WHERE row.account IS NOT NULL
+                    MERGE (a:Account {email: row.account})
+                    WITH a, row
+                    MATCH (e:Email {email_id: row.email_id})
+                    MERGE (e)-[:RECEIVED_BY]->(a)
+                """, rows=batch)
 
-            total_edges += len(rows) * 2  # RECEIVED_BY + SENT_BY per email
-            logger.info(f"  Batch {i // BATCH_SIZE + 1}: {min(i + BATCH_SIZE, total_emails)}/{total_emails} nodes + embeddings created")
+                # SENT_BY edges → Contact nodes
+                session.run("""
+                    UNWIND $rows AS row
+                    WITH row WHERE row.sender IS NOT NULL
+                    MERGE (c:Contact {email: row.sender})
+                    WITH c, row
+                    MATCH (e:Email {email_id: row.email_id})
+                    MERGE (e)-[:SENT_BY]->(c)
+                """, rows=batch)
 
-    # Step 5: Build SIMILAR_TO edges using Neo4j's vector index
-    # Now that all nodes have embeddings, query the vector index for each email
+                # ABOUT edges → entity nodes
+                for row in batch:
+                    text = (row.get("subject") or "") + " " + (row.get("body_preview") or "")
+                    entities = extract_entities(text)
+                    for entity in entities:
+                        try:
+                            session.run(f"""
+                                MERGE (ent:{entity['type']} {{{entity['key']}: $entity_id}})
+                                WITH ent
+                                MATCH (e:Email {{email_id: $email_id}})
+                                MERGE (e)-[:ABOUT]->(ent)
+                            """, entity_id=entity["id"], email_id=row["email_id"])
+                            total_entities += 1
+                        except Exception:
+                            pass
+
+                total_embedded += len(batch)
+                total_edges += len(batch) * 2
+                logger.info(f"  Batch {i // BATCH_SIZE + 1}: {min(i + BATCH_SIZE, total_unembedded)}/{total_unembedded} embedded")
+
+    # Step 5: Build SIMILAR_TO edges via Neo4j vector index
     logger.info("Building SIMILAR_TO edges via Neo4j vector index...")
     similarity_edges = 0
 
     with driver.session() as session:
-        # Get all email IDs
-        all_ids = session.run("MATCH (e:Email) WHERE e.embedding IS NOT NULL RETURN e.email_id AS eid").data()
+        all_ids = session.run(
+            "MATCH (e:Email) WHERE e.embedding IS NOT NULL RETURN e.email_id AS eid"
+        ).data()
 
         edge_batch = []
         for idx, record in enumerate(all_ids):
             eid = record["eid"]
-            # Query Neo4j vector index for top-5 neighbors
             neighbors = session.run("""
                 MATCH (source:Email {email_id: $eid})
                 CALL db.index.vector.queryNodes('email_embedding', 6, source.embedding)
@@ -465,7 +447,6 @@ def bulk_build_graph(db_connection) -> dict:
                     "score": round(n["score"], 4),
                 })
 
-            # Flush edge batch every 1000 edges
             if len(edge_batch) >= 1000:
                 session.run("""
                     UNWIND $edges AS edge
@@ -478,9 +459,8 @@ def bulk_build_graph(db_connection) -> dict:
                 edge_batch = []
 
             if (idx + 1) % 1000 == 0:
-                logger.info(f"  SIMILAR_TO progress: {idx + 1}/{len(all_ids)} emails, {similarity_edges} edges")
+                logger.info(f"  SIMILAR_TO: {idx + 1}/{len(all_ids)} emails, {similarity_edges} edges")
 
-        # Flush remaining
         if edge_batch:
             session.run("""
                 UNWIND $edges AS edge
@@ -492,12 +472,13 @@ def bulk_build_graph(db_connection) -> dict:
             similarity_edges += len(edge_batch)
 
     total_edges += similarity_edges
-
     driver.close()
-    logger.info(f"Graph build complete: {total_emails} nodes (with embeddings), {total_edges} edges, {total_entities} entity links")
+
+    logger.info(f"Graph build complete: {total_embedded} newly embedded, {total_edges} edges, {total_entities} entity links")
 
     return {
-        "nodes_created": total_emails,
+        "total_emails": len(all_ids),
+        "newly_embedded": total_embedded,
         "edges_created": total_edges,
         "entities_linked": total_entities,
         "similarity_edges": similarity_edges,
@@ -630,14 +611,14 @@ def label_communities_via_llm(communities: list[dict]) -> dict:
     prompt += "\nRespond with valid JSON only: {\"community_id\": {\"business_line\": \"...\", \"urgency\": N, \"name\": \"...\"}}\n"
 
     try:
-        resp = httpx.post(
-            f"{OLLAMA_URL}/api/generate",
-            json={"model": "smollm2:1.7b", "prompt": prompt, "stream": False, "format": "json"},
-            timeout=120.0,
+        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+        msg = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=1024,
+            messages=[{"role": "user", "content": prompt}],
         )
-        resp.raise_for_status()
         import json
-        labels = json.loads(resp.json().get("response", "{}"))
+        labels = json.loads(msg.content[0].text)
         return labels
     except Exception as e:
         logger.warning(f"LLM labeling failed: {e}")
